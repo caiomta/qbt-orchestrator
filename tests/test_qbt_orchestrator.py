@@ -598,12 +598,224 @@ class BatchDrainAndSeedLifecycleTests(unittest.TestCase):
 
             cmd = captured_cmds[0]
             self.assertIn("--files-from-raw", cmd)
+            self.assertIn("--ignore-times", cmd)
             self.assertNotIn("--exclude", cmd)
             dest = cmd[3]
             self.assertIn("shell_type=none", dest)
             self.assertIn("disable_hashcheck=true", dest)
             self.assertIn("md5sum_command=none", dest)
             self.assertIn("sha1sum_command=none", dest)
+            self.assertIn("chunk_size=255k", dest)
+
+    def test_auto_single_drain_via_rclone_interrupted_recovery_and_selective_parts(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = make_config(tmp)
+            staging = Path(cfg["staging_dir"])
+            mount = Path(cfg["mount_dir"])
+            logger = qbt.configure_logging()
+
+            # 1) Full auto-single with .!qB check, interrupted move, budget/disk-guard exclusion, and resume
+            sg_dir = staging / "SingleGame"
+            sg_dir.mkdir(parents=True)
+            (sg_dir / "a.bin").write_bytes(b"aaaa")
+            (sg_dir / "b.bin").write_bytes(b"bbbbbb")
+            (staging / ".sg_full.parts").write_bytes(b"parts")
+            (staging / ".other_single.parts").write_bytes(b"keepme")
+
+            store = qbt.StateStore(tmp / "state.json")
+            store.load()
+            torrents = [{
+                "hash": "sg_full",
+                "infohash_v1": "sg_full",
+                "name": "SingleGame",
+                "tags": "auto-single",
+                "save_path": str(staging),
+                "state": "uploading",
+                "progress": 1.0,
+                "auto_tmm": True,
+            }]
+            files = {
+                "sg_full": [
+                    {"index": 0, "name": "SingleGame/a.bin", "size": 4, "progress": 1.0, "priority": 1},
+                    {"index": 1, "name": "SingleGame/b.bin", "size": 6, "progress": 1.0, "priority": 1},
+                ]
+            }
+            client = FakeQbtClient(torrents, files)
+
+            # .!qB present defers drain without adding to single_drains
+            qb_temp = sg_dir / "a.bin.!qB"
+            qb_temp.write_bytes(b"tmp")
+            drained, err = qbt.drain_single_torrents(cfg, store, client.get_torrents(), client, {}, logger)
+            self.assertFalse(drained)
+            self.assertFalse(err)
+            self.assertNotIn("sg_full", store.data["single_drains"])
+            qb_temp.unlink()
+
+            # Mid-move disconnect leaves sg_full in single_drains and raises LaptopDisconnectedDuringOp
+            def fake_rclone_partial(config, rel_names, _logger):
+                self.assertEqual(rel_names, ["SingleGame/a.bin", "SingleGame/b.bin"])
+                (mount / "SingleGame").mkdir(parents=True, exist_ok=True)
+                (mount / "SingleGame/a.bin").write_bytes((staging / "SingleGame/a.bin").read_bytes())
+                (staging / "SingleGame/a.bin").unlink()
+                return subprocess.CompletedProcess(["rclone"], 1, "", "connection reset")
+
+            with mock.patch.object(qbt, "run_rclone_move", side_effect=fake_rclone_partial), \
+                 mock.patch.object(qbt, "probe_laptop", return_value=False):
+                with self.assertRaises(qbt.LaptopDisconnectedDuringOp):
+                    qbt.drain_single_torrents(cfg, store, client.get_torrents(), client, {}, logger)
+
+            self.assertIn("sg_full", store.data["single_drains"])
+            self.assertEqual(store.data["single_drains"]["sg_full"]["wanted_indices"], [0, 1])
+
+            # Excluded from committed_remaining_bytes and disk-guard resume even if progress drops < 1.0
+            client.torrents[0]["progress"] = 0.5
+            client.torrents[0]["state"] = "stoppedDL"
+            client.files_by_hash["sg_full"][1]["progress"] = 0.5
+            store.data["disk_paused"] = True
+            store.data["disk_paused_hashes"] = ["sg_full"]
+            with mock.patch.object(qbt, "get_root_free_bytes", return_value=26 * GIB):
+                budget = qbt.compute_budget(cfg, store.data, client.get_torrents(), client, {})
+            self.assertEqual(budget.committed_remaining_bytes, 0)
+            client.calls.clear()
+            qbt.run_disk_guard(cfg, store, client.get_torrents(), client, int(16.0 * GIB), logger)
+            self.assertNotIn(("start", ["sg_full"]), client.calls)
+            client.torrents[0]["progress"] = 1.0
+            client.files_by_hash["sg_full"][1]["progress"] = 1.0
+
+            # Next online cycle moves only remaining b.bin, cleans .parts + empty dir, disables auto_tmm, swaps tag
+            def fake_rclone_finish(config, rel_names, _logger):
+                self.assertEqual(rel_names, ["SingleGame/b.bin"])
+                (mount / "SingleGame/b.bin").write_bytes((staging / "SingleGame/b.bin").read_bytes())
+                (staging / "SingleGame/b.bin").unlink()
+                return subprocess.CompletedProcess(["rclone"], 0, "", "")
+
+            with mock.patch.object(qbt, "run_rclone_move", side_effect=fake_rclone_finish):
+                drained, err = qbt.drain_single_torrents(cfg, store, client.get_torrents(), client, {}, logger)
+
+            self.assertTrue(drained)
+            self.assertFalse(err)
+            self.assertNotIn("sg_full", store.data["single_drains"])
+            self.assertEqual(qbt.parse_tags(client.torrents[0]), {"seed-laptop"})
+            self.assertFalse(client.torrents[0]["auto_tmm"])
+            self.assertEqual(client.torrents[0]["save_path"], str(mount))
+            self.assertIn(("set_location", ["sg_full"], str(mount)), client.calls)
+            self.assertFalse((staging / ".sg_full.parts").exists())
+            self.assertTrue((staging / ".other_single.parts").exists())
+            self.assertFalse(sg_dir.exists())
+
+            # 2) Selective auto-single preserves its .<hash>.parts file
+            sel_dir = staging / "SelSingle"
+            sel_dir.mkdir(parents=True)
+            (sel_dir / "main.bin").write_bytes(b"12345")
+            sel_parts = staging / ".sg_sel.parts"
+            sel_parts.write_bytes(b"boundary")
+            sel_torrents = [{
+                "hash": "sg_sel",
+                "name": "SelSingle",
+                "tags": "auto-single",
+                "save_path": str(staging),
+                "state": "stoppedUP",
+                "progress": 1.0,
+                "auto_tmm": False,
+            }]
+            sel_files = {
+                "sg_sel": [
+                    {"index": 0, "name": "SelSingle/main.bin", "size": 5, "progress": 1.0, "priority": 1},
+                    {"index": 1, "name": "SelSingle/opt.bin", "size": 10, "progress": 0.0, "priority": 0},
+                ]
+            }
+            sel_client = FakeQbtClient(sel_torrents, sel_files)
+
+            def fake_rclone_sel(config, rel_names, _logger):
+                self.assertEqual(rel_names, ["SelSingle/main.bin"])
+                (mount / "SelSingle").mkdir(parents=True, exist_ok=True)
+                (mount / "SelSingle/main.bin").write_bytes((staging / "SelSingle/main.bin").read_bytes())
+                (staging / "SelSingle/main.bin").unlink()
+                return subprocess.CompletedProcess(["rclone"], 0, "", "")
+
+            with mock.patch.object(qbt, "run_rclone_move", side_effect=fake_rclone_sel):
+                drained, err = qbt.drain_single_torrents(cfg, store, sel_client.get_torrents(), sel_client, {}, logger)
+
+            self.assertTrue(drained)
+            self.assertFalse(err)
+            self.assertTrue(sel_parts.exists())
+            self.assertEqual(qbt.parse_tags(sel_client.torrents[0]), {"seed-laptop"})
+
+            # 3) Already-relocated auto-single with verified files deletes duplicate staging files and promotes
+            dup_dir = staging / "RelocOk"
+            dup_dir.mkdir(parents=True)
+            (dup_dir / "ok.bin").write_bytes(b"hello")
+            (staging / ".sg_reloc.parts").write_bytes(b"parts")
+            (mount / "RelocOk").mkdir(parents=True, exist_ok=True)
+            (mount / "RelocOk/ok.bin").write_bytes(b"hello")
+            reloc_client = FakeQbtClient(
+                [{
+                    "hash": "sg_reloc",
+                    "name": "RelocOk",
+                    "tags": "auto-single",
+                    "save_path": str(mount),
+                    "state": "uploading",
+                    "progress": 1.0,
+                    "auto_tmm": False,
+                }],
+                {"sg_reloc": [{"index": 0, "name": "RelocOk/ok.bin", "size": 5, "progress": 1.0, "priority": 1}]},
+            )
+            drained, err = qbt.drain_single_torrents(cfg, store, reloc_client.get_torrents(), reloc_client, {}, logger)
+            self.assertFalse(drained)
+            self.assertFalse(err)
+            self.assertFalse((dup_dir / "ok.bin").exists())
+            self.assertFalse(dup_dir.exists())
+            self.assertFalse((staging / ".sg_reloc.parts").exists())
+            self.assertEqual(qbt.parse_tags(reloc_client.torrents[0]), {"seed-laptop"})
+
+            # 4) Already-relocated auto-single with truncated file on mount repairs from staging + cleans stale .!qB
+            rep_dir = staging / "RepairGame"
+            rep_dir.mkdir(parents=True)
+            (rep_dir / "corrupt.bin").write_bytes(b"0123456789")
+            (rep_dir / "good.bin").write_bytes(b"abcd")
+            (staging / ".sg_rep.parts").write_bytes(b"parts")
+            (mount / "RepairGame").mkdir(parents=True, exist_ok=True)
+            (mount / "RepairGame/corrupt.bin").write_bytes(b"012")
+            stale_qb = mount / "RepairGame/corrupt.bin.!qB"
+            stale_qb.write_bytes(b"stale")
+            (mount / "RepairGame/good.bin").write_bytes(b"abcd")
+            rep_client = FakeQbtClient(
+                [{
+                    "hash": "sg_rep",
+                    "name": "RepairGame",
+                    "tags": "auto-single",
+                    "save_path": str(mount),
+                    "state": "error",
+                    "progress": 0.6,
+                    "auto_tmm": False,
+                }],
+                {
+                    "sg_rep": [
+                        {"index": 0, "name": "RepairGame/corrupt.bin", "size": 10, "progress": 0.3, "priority": 1},
+                        {"index": 1, "name": "RepairGame/good.bin", "size": 4, "progress": 1.0, "priority": 1},
+                    ]
+                },
+            )
+
+            def fake_rclone_repair(config, rel_names, _logger):
+                self.assertEqual(rel_names, ["RepairGame/corrupt.bin"])
+                (mount / "RepairGame/corrupt.bin").write_bytes((staging / "RepairGame/corrupt.bin").read_bytes())
+                (staging / "RepairGame/corrupt.bin").unlink()
+                return subprocess.CompletedProcess(["rclone"], 0, "", "")
+
+            with mock.patch.object(qbt, "run_rclone_move", side_effect=fake_rclone_repair):
+                drained, err = qbt.drain_single_torrents(cfg, store, rep_client.get_torrents(), rep_client, {}, logger)
+
+            self.assertTrue(drained)
+            self.assertFalse(err)
+            self.assertEqual((mount / "RepairGame/corrupt.bin").read_bytes(), b"0123456789")
+            self.assertFalse(stale_qb.exists())
+            self.assertFalse((rep_dir / "good.bin").exists())
+            self.assertFalse(rep_dir.exists())
+            self.assertFalse((staging / ".sg_rep.parts").exists())
+            self.assertIn(("recheck", ["sg_rep"]), rep_client.calls)
+            self.assertIn("sg_rep", store.data["recheck_cooldowns"])
 
     def test_seed_laptop_recovery_cooldown_and_gc(self):
         with tempfile.TemporaryDirectory() as td:
@@ -785,6 +997,65 @@ class CliAndLockTests(unittest.TestCase):
             self.assertEqual(store.data["batches"]["new_bt"]["phase"], "downloading")
             self.assertEqual(len(store.data["batches"]["new_bt"]["active_batch_indices"]), 2)
             self.assertEqual(client.torrents[0]["state"], "downloading")
+
+    def test_is_mounted_and_ensure_mounted_busy_sshfs_resilience(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = make_config(tmp)
+            mount_dir = cfg["mount_dir"]
+
+            # Confirm configure_logging closes existing handlers instead of leaking sockets
+            logger = qbt.configure_logging()
+            dummy_handler = mock.Mock(spec=logging.Handler)
+            logger.addHandler(dummy_handler)
+            qbt.configure_logging()
+            dummy_handler.close.assert_called_once()
+
+            # 1) is_mounted runs mountpoint -q then timeout 15 ls -1 mount_dir
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(qbt.subprocess, "run", side_effect=fake_run):
+                self.assertTrue(qbt.is_mounted(mount_dir))
+            self.assertEqual(
+                calls,
+                [
+                    ["mountpoint", "-q", mount_dir],
+                    ["timeout", "15", "ls", "-1", mount_dir],
+                ],
+            )
+
+            # 2) ensure_mounted returns True when mount-torrents reports "Already mounted"
+            with mock.patch.object(qbt, "is_mounted", return_value=False), \
+                 mock.patch.object(
+                     qbt.subprocess,
+                     "run",
+                     return_value=subprocess.CompletedProcess(["mount-torrents"], 0, "Already mounted at mnt.\n", ""),
+                 ):
+                self.assertTrue(qbt.ensure_mounted(cfg, False, logger))
+
+            # 3) TimeoutExpired raises LaptopDisconnectedDuringOp when laptop offline, returns False when online
+            with mock.patch.object(qbt, "is_mounted", return_value=False), \
+                 mock.patch.object(
+                     qbt.subprocess,
+                     "run",
+                     side_effect=subprocess.TimeoutExpired(["mount-torrents"], 35),
+                 ), \
+                 mock.patch.object(qbt, "probe_laptop", return_value=False):
+                with self.assertRaises(qbt.LaptopDisconnectedDuringOp):
+                    qbt.ensure_mounted(cfg, False, logger)
+
+            with mock.patch.object(qbt, "is_mounted", return_value=False), \
+                 mock.patch.object(
+                     qbt.subprocess,
+                     "run",
+                     side_effect=subprocess.TimeoutExpired(["mount-torrents"], 35),
+                 ), \
+                 mock.patch.object(qbt, "probe_laptop", return_value=True):
+                self.assertFalse(qbt.ensure_mounted(cfg, False, logger))
 
 
 if __name__ == "__main__":

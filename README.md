@@ -9,7 +9,7 @@ Orquestrador automático em escopo de usuário (`systemd --user`, Python 3 *stdl
 - **Isolamento estrito por tags:** torrents sem tag (ou com tags personalizadas) são **100% ignorados**.
 - **Guarda de disco com histerese:** pausa downloads gerenciados ativos quando o espaço livre em `/` cai abaixo de `10.0 GiB` e retoma apenas quando volta a `>= 15.0 GiB`, preservando pausas manuais e torrents em `moving`.
 - **Triagem automática (`auto`):** classifica torrents em:
-  - `auto-single`: cabe inteiro no orçamento de staging → baixa em `staging_dir` e move via `setLocation` para o mount SFTP ao concluir.
+  - `auto-single`: cabe inteiro no orçamento de staging → baixa em `staging_dir` e, ao concluir, drena via `rclone move --files-from-raw --ignore-times` (`chunk_size=255k` sobre SFTP direto) antes do `setLocation` para o mount SFTP (preservando `.<hash>.parts` em torrents seletivos e autorreparando arquivos truncados já realocados a partir de `staging_dir`).
   - `auto-batch`: total maior que o staging, mas todos os arquivos individuais cabem → seleciona lotes ótimos (Programação Dinâmica 0/1 com discretização de `16 MiB` + complementação exata + fallback *First-Fit Decreasing* para `> 500` arquivos), drena cada lote via `rclone move` (SFTP direto) e finaliza com `recheck` único.
   - `too-big`: contém ao menos um arquivo desejado maior que o teto teórico do SSD → mantido parado como alerta visual na WebUI.
 - **Seeding sob demanda (`seed-laptop`):** inicia o seeding quando o servidor SFTP remoto fica online (com autorrecuperação via `recheck` e cooldown de 10 min) e pausa imediatamente ao desconectar — incluindo hook instantâneo `--on-disconnect` antes do `fusermount` e trava `chmod 500` no ponto de montagem.
@@ -33,7 +33,7 @@ qbt-orchestrator/
 │   ├── qbt-orchestrator.service      # Unit Type=oneshot (systemd --user)
 │   └── qbt-orchestrator.timer        # Timer periódico (a cada 2 min)
 ├── tests/
-│   └── test_qbt_orchestrator.py      # Suíte de testes unitários (15 testes)
+│   └── test_qbt_orchestrator.py      # Suíte de testes unitários (17 testes)
 ├── install.sh                        # Script instalador/desinstalador portátil
 └── README.md
 ```
@@ -47,7 +47,7 @@ qbt-orchestrator/
 | Dependência | Versão / Detalhes | Finalidade |
 | :--- | :--- | :--- |
 | **Python 3** | `>= 3.10` (**apenas biblioteca padrão**, zero `pip`/`venv`) | Execução do `qbt-orchestrator` e leitura de JSON no `mount-torrents`. |
-| **`rclone`** | `>= 1.60` | Transferência de lotes `auto-batch` via SFTP direto (`rclone move --files-from-raw`). |
+| **`rclone`** | `>= 1.60` | Transferência de `auto-single` e lotes `auto-batch` via SFTP direto (`rclone move --files-from-raw --ignore-times`, `chunk_size=255k`). |
 | **`sshfs`** | Qualquer versão recente | Montagem do diretório remoto de torrents para `setLocation` e seeding. |
 | **`fuse3` / `fuse`** | `fusermount3` ou `fusermount` | Desmontagem segura no hook de saída do `mount-torrents`. |
 | **`openssh-client`** | `ssh`, `ssh-keygen`, `ssh-keyscan` | Transporte SSH/SFTP autenticado por chave pública. |
@@ -154,7 +154,7 @@ Depois reinicie o `qbittorrent-nox`.
    ```
 3. Valide o acesso SFTP via `rclone` (substitua host/porta/usuário/caminho conforme seu `config.json`):
    ```bash
-   rclone lsd ":sftp,host=198.51.100.10,port=2022,user=meu_usuario,key_file=$HOME/.ssh/id_ed25519_sftp_torrents,known_hosts_file=$HOME/.ssh/known_hosts,shell_type=none,disable_hashcheck=true,md5sum_command=none,sha1sum_command=none:/home/meu_usuario/Torrents"
+   rclone lsd ":sftp,host=198.51.100.10,port=2022,user=meu_usuario,key_file=$HOME/.ssh/id_ed25519_sftp_torrents,known_hosts_file=$HOME/.ssh/known_hosts,shell_type=none,disable_hashcheck=true,md5sum_command=none,sha1sum_command=none,chunk_size=255k:/home/meu_usuario/Torrents"
    ```
 
 ### 4. Validação e Ativação do Timer
@@ -200,7 +200,7 @@ systemctl --user daemon-reload
 | :--- | :--- |
 | *(sem tag)* | Fluxo manual livre — ignorado 100% pelo orquestrador. |
 | `auto` | Entrada no pipeline. Após receber metadados, é promovido para `auto-single`, `auto-batch` ou `too-big`. |
-| `auto-single` | Cabe inteiro no staging; ao completar 100% com o host SFTP online, é movido para o mount e vira `seed-laptop`. |
+| `auto-single` | Cabe inteiro no staging; ao completar 100% com o host SFTP online, é drenado via `rclone move --files-from-raw --ignore-times` (`chunk_size=255k`) antes do `setLocation` (com autorreparo de arquivos truncados já realocados), e vira `seed-laptop`. |
 | `auto-batch` | Baixado e drenado em lotes ótimos via `rclone move`; após o último lote, faz `recheck` único e vira `seed-laptop`. |
 | `too-big` | Contém ≥ 1 arquivo individual desejado maior que o teto seguro do SSD. Mantido parado como alerta visual. |
 | `seed-laptop` | Reside no host remoto; inicia seeding automaticamente quando online e pausa imediatamente quando offline. |

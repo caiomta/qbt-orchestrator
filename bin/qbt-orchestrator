@@ -78,7 +78,9 @@ class BudgetInfo:
 def configure_logging(verbose: bool = False, use_syslog: bool = False) -> logging.Logger:
     """Configure console logging and optional /dev/log syslog output."""
     logger = logging.getLogger("qbt_orchestrator")
-    logger.handlers.clear()
+    for existing in list(logger.handlers):
+        logger.removeHandler(existing)
+        existing.close()
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
     logger.propagate = False
 
@@ -390,6 +392,7 @@ class StateStore:
             "disk_paused_hashes": [],
             "queued_single_hashes": [],
             "batches": {},
+            "single_drains": {},
             "recheck_cooldowns": {},
         }
 
@@ -407,6 +410,8 @@ class StateStore:
             merged["queued_single_hashes"] = []
         if not isinstance(merged.get("batches"), dict):
             merged["batches"] = {}
+        if not isinstance(merged.get("single_drains"), dict):
+            merged["single_drains"] = {}
         if not isinstance(merged.get("recheck_cooldowns"), dict):
             merged["recheck_cooldowns"] = {}
         self.data = merged
@@ -462,6 +467,11 @@ class StateStore:
             cleaned_queued.append(h)
         if len(cleaned_queued) != len(self.data["queued_single_hashes"]):
             self.data["queued_single_hashes"] = cleaned_queued
+
+        for h in list(self.data["single_drains"].keys()):
+            if h not in valid_hashes or tags["single"] not in parse_tags(torrents_by_hash[h]):
+                del self.data["single_drains"][h]
+                dirty = True
 
         for h in list(self.data["batches"].keys()):
             if h not in valid_hashes or tags["batch"] not in parse_tags(torrents_by_hash[h]):
@@ -586,6 +596,7 @@ def compute_budget(
     tags = config["tags"]
     queued_singles = set(state.get("queued_single_hashes", []))
     disk_paused_hashes = set(state.get("disk_paused_hashes", []))
+    single_drains = state.get("single_drains", {})
     batches = state.get("batches", {})
 
     committed_remaining = 0
@@ -596,7 +607,7 @@ def compute_budget(
         if save_path != staging_dir:
             continue
 
-        if tags["single"] in t_tags and t.get("progress", 0.0) < 1.0:
+        if tags["single"] in t_tags and t.get("progress", 0.0) < 1.0 and h not in single_drains:
             t_state = t.get("state", "")
             if h in queued_singles and t_state in STOPPED_STATES:
                 continue
@@ -695,7 +706,7 @@ def run_disk_guard(
                 continue
 
             if tags["single"] in t_tags:
-                if t.get("progress", 0.0) < 1.0:
+                if t.get("progress", 0.0) < 1.0 and h not in state.get("single_drains", {}):
                     to_resume.append(h)
             elif tags["batch"] in t_tags:
                 batch = batches.get(h)
@@ -1047,7 +1058,7 @@ def probe_laptop(host: str, port: int, timeout: float = 2.0) -> bool:
         return False
 
 
-def is_mounted(mount_dir: str) -> bool:
+def is_mounted(mount_dir: str, timeout_sec: int = 15) -> bool:
     """Verify mount_dir is mounted and responsive via mountpoint + bounded ls."""
     mp = subprocess.run(
         ["mountpoint", "-q", mount_dir],
@@ -1058,7 +1069,7 @@ def is_mounted(mount_dir: str) -> bool:
     if mp.returncode != 0:
         return False
     ls_proc = subprocess.run(
-        ["timeout", "3", "ls", mount_dir],
+        ["timeout", str(int(timeout_sec)), "ls", "-1", mount_dir],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
@@ -1091,13 +1102,20 @@ def ensure_mounted(config: dict[str, Any], dry_run: bool, logger: logging.Logger
         cmd = [mount_script]
 
     logger.info("Mounting laptop SFTP directory at %s", mount_dir)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, close_fds=True, check=False)
-    if proc.returncode != 0 or not is_mounted(mount_dir):
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=35, close_fds=True, check=False)
+    except subprocess.TimeoutExpired:
         if not probe_laptop(config["laptop_host"], int(config["laptop_port"])):
             raise LaptopDisconnectedDuringOp("Laptop went offline during mount attempt")
-        logger.error("Failed to mount %s (rc=%d): %s %s", mount_dir, proc.returncode, proc.stdout.strip(), proc.stderr.strip())
+        logger.error("Timed out waiting for mount script %s on %s", mount_script, mount_dir)
         return False
-    return True
+
+    if proc.returncode == 0 and ("Already mounted" in proc.stdout or is_mounted(mount_dir)):
+        return True
+    if not probe_laptop(config["laptop_host"], int(config["laptop_port"])):
+        raise LaptopDisconnectedDuringOp("Laptop went offline during mount attempt")
+    logger.error("Failed to mount %s (rc=%d): %s %s", mount_dir, proc.returncode, proc.stdout.strip(), proc.stderr.strip())
+    return False
 
 
 def build_sftp_destination(config: dict[str, Any]) -> str:
@@ -1106,7 +1124,7 @@ def build_sftp_destination(config: dict[str, Any]) -> str:
         f":sftp,host={config['laptop_host']},port={int(config['laptop_port'])},"
         f"user={config['laptop_user']},key_file={config['ssh_key_path']},"
         f"known_hosts_file={config['known_hosts_path']},"
-        f"shell_type=none,disable_hashcheck=true,md5sum_command=none,sha1sum_command=none:"
+        f"shell_type=none,disable_hashcheck=true,md5sum_command=none,sha1sum_command=none,chunk_size=255k:"
         f"{config['laptop_remote_dir']}"
     )
 
@@ -1131,6 +1149,7 @@ def run_rclone_move(
             sftp_dest,
             "--files-from-raw",
             tmp_list_path,
+            "--ignore-times",
             "--transfers",
             "2",
             "--checkers",
@@ -1209,32 +1228,328 @@ def cleanup_torrent_staging_residuals(
 
 def drain_single_torrents(
     config: dict[str, Any],
+    state_store: StateStore,
     torrents: list[dict[str, Any]],
     client: QbtClient,
+    files_cache: dict[str, list[dict[str, Any]]],
     logger: logging.Logger,
-) -> None:
-    """Move completed auto-single torrents to mount_dir and promote to seed-laptop once relocated."""
+) -> tuple[bool, bool]:
+    """Move completed auto-single torrents to mount_dir via rclone move and promote to seed-laptop."""
     tags = config["tags"]
+    staging_dir = config["staging_dir"]
     mount_dir = config["mount_dir"]
     mount_norm = norm_path(mount_dir)
+    cooldown = int(config["recheck_cooldown_sec"])
+    state = state_store.data
+    single_drains = state.setdefault("single_drains", {})
+
+    drained_any = False
+    had_error = False
+
+    def resolve_wanted(h: str, files: list[dict[str, Any]], files_map: dict[int, dict[str, Any]]) -> list[int]:
+        entry = single_drains.get(h)
+        if isinstance(entry, dict) and entry.get("wanted_indices"):
+            raw_wanted = entry["wanted_indices"]
+        else:
+            raw_wanted = [f["index"] for f in files if f.get("priority", 0) > 0]
+            if not raw_wanted:
+                raw_wanted = [f["index"] for f in files]
+        return [i for i in raw_wanted if i in files_map]
+
+    def is_complete_on_mount(files_map: dict[int, dict[str, Any]], idx: int) -> bool:
+        dst_path = os.path.join(mount_dir, files_map[idx]["name"])
+        expected_size = int(files_map[idx].get("size", 0))
+        try:
+            return os.path.isfile(dst_path) and os.path.getsize(dst_path) == expected_size
+        except OSError:
+            return False
+
+    def cleanup_staging_duplicates(
+        torrent: dict[str, Any],
+        wanted_indices: list[int],
+        files_map: dict[int, dict[str, Any]],
+    ) -> None:
+        for idx in wanted_indices:
+            dup_path = os.path.join(staging_dir, files_map[idx]["name"])
+            if os.path.isfile(dup_path):
+                try:
+                    os.unlink(dup_path)
+                    logger.info("Removed duplicate staging file %s", dup_path)
+                except OSError as exc:
+                    logger.warning("Could not remove duplicate staging file %s: %s", dup_path, exc)
+        cleanup_torrent_staging_residuals(
+            staging_dir=staging_dir,
+            torrent=torrent,
+            files_map=files_map,
+            remove_parts=(set(wanted_indices) == set(files_map.keys())),
+            logger=logger,
+        )
 
     for t in torrents:
         h = t["hash"]
         if tags["single"] not in parse_tags(t):
             continue
-        if t.get("progress", 0.0) < 1.0:
-            continue
-        if t.get("state") in CHECKING_OR_MOVING_STATES:
+        t_state = t.get("state", "")
+        if t_state in CHECKING_OR_MOVING_STATES:
             continue
 
         if norm_path(t.get("save_path", "")) == mount_norm:
+            files = fetch_files_cached(client, h, files_cache)
+            files_map = {f["index"]: f for f in files}
+            wanted_indices = resolve_wanted(h, files, files_map)
+            all_on_mount = bool(wanted_indices) and all(is_complete_on_mount(files_map, i) for i in wanted_indices)
+
+            if not all_on_mount:
+                incomplete_indices = [i for i in wanted_indices if not is_complete_on_mount(files_map, i)]
+                recoverable_from_staging = bool(incomplete_indices)
+                for i in incomplete_indices:
+                    rel_name = files_map[i]["name"]
+                    src_path = os.path.join(staging_dir, rel_name)
+                    expected_size = int(files_map[i].get("size", 0))
+                    try:
+                        valid_src = (
+                            not rel_name.endswith((".parts", ".!qB"))
+                            and not os.path.exists(src_path + ".!qB")
+                            and os.path.isfile(src_path)
+                            and os.path.getsize(src_path) == expected_size
+                        )
+                    except OSError:
+                        valid_src = False
+                    if not valid_src:
+                        recoverable_from_staging = False
+                        break
+
+                if recoverable_from_staging:
+                    if client.dry_run:
+                        logger.info(
+                            "[DRY-RUN] Would repair %d incomplete file(s) on %s from staging via rclone move for relocated auto-single %s",
+                            len(incomplete_indices),
+                            mount_dir,
+                            h,
+                        )
+                        continue
+
+                    if t_state not in STOPPED_STATES:
+                        client.stop_torrents([h])
+                        if not wait_until_stopped(client, h, timeout=10.0):
+                            logger.warning("Torrent %s did not stop in time before repair; deferring", h)
+                            continue
+                        t["state"] = "stoppedDL"
+
+                    proc = run_rclone_move(config, [files_map[i]["name"] for i in incomplete_indices], logger)
+                    if proc.returncode != 0:
+                        if not probe_laptop(config["laptop_host"], int(config["laptop_port"])):
+                            raise LaptopDisconnectedDuringOp(
+                                f"Laptop disconnected during repair rclone move for {h} (rc={proc.returncode})"
+                            )
+                        logger.error(
+                            "rclone move repair failed for %s (rc=%d): %s %s",
+                            h,
+                            proc.returncode,
+                            proc.stdout.strip(),
+                            proc.stderr.strip(),
+                        )
+                        had_error = True
+                        continue
+
+                    repair_failed = False
+                    for i in incomplete_indices:
+                        rel_name = files_map[i]["name"]
+                        src_path = os.path.join(staging_dir, rel_name)
+                        dst_path = os.path.join(mount_dir, rel_name)
+                        # Allow up to 6s for sshfs cache_timeout=5 expiration after SFTP overwrite
+                        if not os.path.exists(src_path) and not is_complete_on_mount(files_map, i):
+                            deadline = time.monotonic() + 6.0
+                            while time.monotonic() < deadline and not is_complete_on_mount(files_map, i):
+                                time.sleep(0.5)
+                        if not os.path.exists(src_path) and is_complete_on_mount(files_map, i):
+                            stale_qb = dst_path + ".!qB"
+                            if os.path.exists(stale_qb):
+                                try:
+                                    os.unlink(stale_qb)
+                                    logger.info("Removed stale incomplete file %s on mount", stale_qb)
+                                except OSError as exc:
+                                    logger.warning("Could not remove stale %s: %s", stale_qb, exc)
+                        else:
+                            logger.error("Post-repair verification failed for %s", rel_name)
+                            repair_failed = True
+                            had_error = True
+
+                    if repair_failed:
+                        continue
+
+                    cleanup_staging_duplicates(t, wanted_indices, files_map)
+                    client.recheck_torrents([h])
+                    state["recheck_cooldowns"][h] = time.time()
+                    state_store.save()
+                    drained_any = True
+                    continue
+
+            if t_state in RECOVERY_STATES or float(t.get("progress", 0.0)) < 1.0:
+                if all_on_mount:
+                    now = time.time()
+                    last_recheck = float(state["recheck_cooldowns"].get(h, 0.0))
+                    if now - last_recheck >= cooldown:
+                        logger.info("Triggering recheck for relocated auto-single torrent %s (state=%s)", h, t_state)
+                        client.recheck_torrents([h])
+                        state["recheck_cooldowns"][h] = now
+                        state_store.save()
+                else:
+                    logger.warning("Relocated auto-single torrent %s is incomplete on %s", h, mount_dir)
+                continue
+
+            if not client.dry_run and all_on_mount:
+                cleanup_staging_duplicates(t, wanted_indices, files_map)
+            if h in single_drains:
+                single_drains.pop(h, None)
+                state_store.save()
             logger.info("auto-single torrent %s relocated; promoting to %s", h, tags["seed"])
             client.swap_tag(h, tags["single"], tags["seed"])
-        else:
-            logger.info("Moving completed auto-single torrent %s to %s", h, mount_dir)
-            if t.get("auto_tmm"):
-                client.set_auto_management([h], False)
-            client.set_location([h], mount_dir)
+            continue
+
+        # Branch B: still in staging_dir
+        if float(t.get("progress", 0.0)) < 1.0 and h not in single_drains:
+            continue
+
+        files = fetch_files_cached(client, h, files_cache)
+        files_map = {f["index"]: f for f in files}
+        wanted_indices = resolve_wanted(h, files, files_map)
+        if not wanted_indices:
+            continue
+
+        if client.dry_run:
+            logger.info(
+                "[DRY-RUN] Would stop, rclone move %d file(s), setLocation to %s, and promote auto-single %s to %s",
+                len(wanted_indices),
+                mount_dir,
+                h,
+                tags["seed"],
+            )
+            continue
+
+        if t_state not in STOPPED_STATES:
+            client.stop_torrents([h])
+            if not wait_until_stopped(client, h, timeout=10.0):
+                logger.warning("Torrent %s did not stop in time; deferring auto-single drain", h)
+                continue
+            t["state"] = "stoppedUP"
+
+        qb_still_present = [
+            os.path.join(staging_dir, files_map[i]["name"] + ".!qB")
+            for i in wanted_indices
+            if os.path.exists(os.path.join(staging_dir, files_map[i]["name"] + ".!qB"))
+        ]
+        if qb_still_present:
+            logger.warning("Incomplete .!qB file still present (%s); deferring auto-single drain", qb_still_present[0])
+            continue
+
+        if h not in single_drains:
+            single_drains[h] = {
+                "name": t.get("name", h),
+                "wanted_indices": sorted(wanted_indices),
+            }
+            state_store.save()
+
+        to_move: list[tuple[int, str]] = []
+        already_delivered: set[int] = set()
+        bad_file = False
+        for i in wanted_indices:
+            rel_name = files_map[i]["name"]
+            if rel_name.endswith(".parts") or rel_name.endswith(".!qB"):
+                logger.error("Refusing to transfer internal qBittorrent file %s", rel_name)
+                bad_file = True
+                had_error = True
+                break
+            src_path = os.path.join(staging_dir, rel_name)
+            if os.path.isfile(src_path):
+                to_move.append((i, rel_name))
+            elif is_complete_on_mount(files_map, i):
+                already_delivered.add(i)
+            else:
+                logger.error("auto-single file %s missing on both %s and %s", rel_name, staging_dir, mount_dir)
+                bad_file = True
+                had_error = True
+                break
+
+        if bad_file:
+            continue
+
+        if to_move:
+            proc = run_rclone_move(config, [rel for _, rel in to_move], logger)
+            if proc.returncode != 0:
+                if not probe_laptop(config["laptop_host"], int(config["laptop_port"])):
+                    raise LaptopDisconnectedDuringOp(
+                        f"Laptop disconnected during auto-single rclone move for {h} (rc={proc.returncode})"
+                    )
+                logger.error(
+                    "rclone move failed for auto-single %s (rc=%d): %s %s",
+                    h,
+                    proc.returncode,
+                    proc.stdout.strip(),
+                    proc.stderr.strip(),
+                )
+                had_error = True
+                continue
+
+            verify_failed = False
+            for i, rel_name in to_move:
+                src_path = os.path.join(staging_dir, rel_name)
+                # Allow up to 6s for sshfs cache_timeout=5 expiration after SFTP write
+                if not os.path.exists(src_path) and not is_complete_on_mount(files_map, i):
+                    deadline = time.monotonic() + 6.0
+                    while time.monotonic() < deadline and not is_complete_on_mount(files_map, i):
+                        time.sleep(0.5)
+                if os.path.exists(src_path) or not is_complete_on_mount(files_map, i):
+                    logger.error("Post-move verification failed for auto-single file %s", rel_name)
+                    verify_failed = True
+                    had_error = True
+
+            if verify_failed:
+                continue
+
+            drained_any = True
+
+        leftover = [
+            files_map[i]["name"]
+            for i in wanted_indices
+            if os.path.exists(os.path.join(staging_dir, files_map[i]["name"]))
+            or os.path.exists(os.path.join(staging_dir, files_map[i]["name"] + ".!qB"))
+        ]
+        if leftover:
+            logger.error("Cannot relocate auto-single %s: wanted files still in staging (%s)", h, leftover[0])
+            had_error = True
+            continue
+
+        cleanup_torrent_staging_residuals(
+            staging_dir=staging_dir,
+            torrent=t,
+            files_map=files_map,
+            remove_parts=(set(wanted_indices) == set(files_map.keys())),
+            logger=logger,
+        )
+
+        if t.get("auto_tmm"):
+            client.set_auto_management([h], False)
+        client.set_location([h], mount_dir)
+        if not wait_for_location(client, h, mount_dir, timeout=30.0):
+            logger.info("setLocation still moving for auto-single %s; will finish next cycle", h)
+            continue
+
+        fresh = next((item for item in client.get_torrents() if item.get("hash") == h), None)
+        if fresh is None or fresh.get("state", "") in CHECKING_OR_MOVING_STATES:
+            continue
+        if fresh.get("state", "") in RECOVERY_STATES or float(fresh.get("progress", 0.0)) < 1.0:
+            client.recheck_torrents([h])
+            state["recheck_cooldowns"][h] = time.time()
+            state_store.save()
+            continue
+
+        single_drains.pop(h, None)
+        state_store.save()
+        logger.info("Drained auto-single torrent %s -> %s", h, tags["seed"])
+        client.swap_tag(h, tags["single"], tags["seed"])
+
+    return drained_any, had_error
 
 
 def drain_batch_torrents(
@@ -1597,8 +1912,11 @@ def run_cycle(
             return 1
 
         torrents = client.get_torrents()
-        drain_single_torrents(config, torrents, client, logger)
-        drained_any, had_error = drain_batch_torrents(config, state_store, torrents, client, files_cache, logger)
+        files_cache.clear()
+        single_drained, single_err = drain_single_torrents(config, state_store, torrents, client, files_cache, logger)
+        batch_drained, batch_err = drain_batch_torrents(config, state_store, torrents, client, files_cache, logger)
+        drained_any = single_drained or batch_drained
+        had_error = single_err or batch_err
     except LaptopDisconnectedDuringOp as exc:
         logger.info("%s; pausing %s torrents cleanly", exc, config["tags"]["seed"])
         try:

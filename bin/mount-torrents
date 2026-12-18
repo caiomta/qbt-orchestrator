@@ -64,7 +64,7 @@ else
   exit 1
 fi
 
-if mountpoint -q "$MOUNTPOINT" 2>/dev/null && timeout 3 ls "$MOUNTPOINT" >/dev/null 2>&1; then
+if mountpoint -q "$MOUNTPOINT" 2>/dev/null && timeout 15 ls -1 "$MOUNTPOINT" >/dev/null 2>&1; then
   echo "Already mounted at $MOUNTPOINT."
   exit 0
 fi
@@ -99,9 +99,9 @@ nohup bash -c '
 
 BG_PID=$!
 
-# Wait up to 5s to confirm mount succeeded
-for _ in {1..10}; do
-  if mountpoint -q "$MOUNTPOINT" 2>/dev/null && timeout 3 ls "$MOUNTPOINT" >/dev/null 2>&1; then
+# Wait up to 10s to confirm mount succeeded
+for _ in {1..20}; do
+  if mountpoint -q "$MOUNTPOINT" 2>/dev/null && timeout 5 ls -1 "$MOUNTPOINT" >/dev/null 2>&1; then
     echo "Mounted at $MOUNTPOINT (auto-unmount active)."
     exit 0
   fi
