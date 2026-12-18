@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic trigger for qbt-orchestrator
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Persistent=false
+Unit=qbt-orchestrator.service
+
+[Install]
+WantedBy=timers.target

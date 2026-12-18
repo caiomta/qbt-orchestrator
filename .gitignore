@@ -1,0 +1,18 @@
+# Sensitive runtime files (never commit)
+credentials.json
+config.json
+state.json
+*.key
+*.pem
+id_ed25519*
+known_hosts
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store

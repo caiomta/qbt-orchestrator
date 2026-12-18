@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Portable SFTP/SSHFS mounter for qbt-orchestrator.
+# Reads connection settings from ~/.config/qbt-orchestrator/config.json (or $QBT_ORCH_CONFIG).
+
+CONFIG_FILE="${QBT_ORCH_CONFIG:-$HOME/.config/qbt-orchestrator/config.json}"
+ORCHESTRATOR_BIN="${QBT_ORCH_BIN:-$HOME/.local/bin/qbt-orchestrator}"
+
+if [[ ! -f "$CONFIG_FILE" ]]; then
+  echo "Error: config file not found at $CONFIG_FILE" >&2
+  exit 1
+fi
+
+mapfile -t CFG < <(python3 - "$CONFIG_FILE" <<'PY'
+import json
+import os
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    cfg = json.load(fh)
+
+def val(key, default=""):
+    v = cfg.get(key, default)
+    return os.path.expanduser(str(v)) if isinstance(v, str) else str(v)
+
+print(val("mount_dir"))
+print(val("laptop_host"))
+print(val("laptop_port", 22))
+print(val("laptop_user"))
+print(val("laptop_remote_dir"))
+print(val("ssh_key_path"))
+print(val("known_hosts_path"))
+PY
+)
+
+MOUNTPOINT="${CFG[0]}"
+HOST="${CFG[1]}"
+PORT="${CFG[2]}"
+REMOTE_USER="${CFG[3]}"
+REMOTE_DIR="${CFG[4]}"
+KEY="${CFG[5]}"
+KNOWN_HOSTS="${CFG[6]}"
+LOG="/tmp/sftp-torrents-${UID}.log"
+
+if [[ -z "$MOUNTPOINT" || -z "$HOST" || -z "$REMOTE_DIR" ]]; then
+  echo "Error: mount_dir, laptop_host, and laptop_remote_dir must be set in $CONFIG_FILE" >&2
+  exit 1
+fi
+
+if [[ -n "$REMOTE_USER" ]]; then
+  REMOTE_TARGET="${REMOTE_USER}@${HOST}:${REMOTE_DIR}"
+else
+  REMOTE_TARGET="${HOST}:${REMOTE_DIR}"
+fi
+
+FUSERMOUNT_BIN=""
+if command -v fusermount3 >/dev/null 2>&1; then
+  FUSERMOUNT_BIN="fusermount3"
+elif command -v fusermount >/dev/null 2>&1; then
+  FUSERMOUNT_BIN="fusermount"
+else
+  echo "Error: neither fusermount3 nor fusermount found in PATH" >&2
+  exit 1
+fi
+
+if mountpoint -q "$MOUNTPOINT" 2>/dev/null && timeout 3 ls "$MOUNTPOINT" >/dev/null 2>&1; then
+  echo "Already mounted at $MOUNTPOINT."
+  exit 0
+fi
+
+# Clear any stale mount and temporarily allow write access for sshfs
+"$FUSERMOUNT_BIN" -uz "$MOUNTPOINT" 2>/dev/null || true
+mkdir -p "$MOUNTPOINT"
+chmod 700 "$MOUNTPOINT"
+
+SSHFS_OPTS="ssh_command=ssh -4,IdentitiesOnly=yes,ServerAliveInterval=15,ServerAliveCountMax=3,cache_timeout=5,uid=$(id -u),gid=$(id -g)"
+if [[ -n "$KEY" ]]; then
+  SSHFS_OPTS="${SSHFS_OPTS},IdentityFile=${KEY}"
+fi
+if [[ -n "$KNOWN_HOSTS" ]]; then
+  SSHFS_OPTS="${SSHFS_OPTS},UserKnownHostsFile=${KNOWN_HOSTS}"
+fi
+
+nohup bash -c '
+  MOUNTPOINT="$1"; PORT="$2"; REMOTE_TARGET="$3"; SSHFS_OPTS="$4"; ORCHESTRATOR_BIN="$5"; FUSERMOUNT_BIN="$6"
+
+  cleanup() {
+    if [[ -x "$ORCHESTRATOR_BIN" ]]; then
+      "$ORCHESTRATOR_BIN" --on-disconnect >/dev/null 2>&1 || true
+    fi
+    "$FUSERMOUNT_BIN" -u "$MOUNTPOINT" 2>/dev/null || "$FUSERMOUNT_BIN" -uz "$MOUNTPOINT" 2>/dev/null || true
+    chmod 500 "$MOUNTPOINT" 2>/dev/null || true
+  }
+  trap cleanup EXIT
+
+  sshfs -f -p "$PORT" -o "$SSHFS_OPTS" "$REMOTE_TARGET" "$MOUNTPOINT"
+' _ "$MOUNTPOINT" "$PORT" "$REMOTE_TARGET" "$SSHFS_OPTS" "$ORCHESTRATOR_BIN" "$FUSERMOUNT_BIN" >"$LOG" 2>&1 </dev/null &
+
+BG_PID=$!
+
+# Wait up to 5s to confirm mount succeeded
+for _ in {1..10}; do
+  if mountpoint -q "$MOUNTPOINT" 2>/dev/null && timeout 3 ls "$MOUNTPOINT" >/dev/null 2>&1; then
+    echo "Mounted at $MOUNTPOINT (auto-unmount active)."
+    exit 0
+  fi
+  if ! kill -0 "$BG_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.5
+done
+
+echo "Failed to mount. Log ($LOG):" >&2
+cat "$LOG" >&2 || true
+exit 1

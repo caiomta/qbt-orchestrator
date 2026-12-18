@@ -1,0 +1,12 @@
+[Unit]
+Description=qBittorrent staging, batching, and remote SFTP seeding orchestrator
+After=network-online.target
+Wants=network-online.target
+# Optional: uncomment if you have an email/alert failure notifier unit installed
+# OnFailure=msmtp-error-notify@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/qbt-orchestrator
+StandardOutput=journal
+StandardError=journal

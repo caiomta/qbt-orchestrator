@@ -1,0 +1,1677 @@
+#!/usr/bin/env python3
+"""Automated staging, knapsack batching, draining, and seeding orchestrator for qBittorrent."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import fcntl
+import http.cookiejar
+import json
+import logging
+import logging.handlers
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+
+STOPPED_DL_STATES = {"stoppedDL", "pausedDL"}
+STOPPED_UP_STATES = {"stoppedUP", "pausedUP"}
+STOPPED_STATES = STOPPED_DL_STATES | STOPPED_UP_STATES
+ACTIVE_DL_STATES = {
+    "downloading",
+    "stalledDL",
+    "forcedDL",
+    "queuedDL",
+    "allocating",
+    "checkingDL",
+}
+CHECKING_OR_MOVING_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "moving"}
+RECOVERY_STATES = {"error", "missingFiles"}
+
+DEFAULT_CONFIG_PATH = Path.home() / ".config/qbt-orchestrator/config.json"
+DEFAULT_CREDENTIALS_PATH = Path.home() / ".config/qbt-orchestrator/credentials.json"
+DEFAULT_STATE_PATH = Path.home() / ".local/share/qbt-orchestrator/state.json"
+
+GIB = 1024 ** 3
+MIB = 1024 ** 2
+FILE_PRIO_CHUNK_SIZE = 200
+
+
+class QbtUnavailableError(Exception):
+    """Raised when qBittorrent WebAPI is unreachable (e.g., stopped on-demand service)."""
+
+
+class QbtAuthError(Exception):
+    """Raised when credentials are missing, empty, or rejected by qBittorrent."""
+
+
+class QbtApiError(Exception):
+    """Raised on unexpected WebAPI responses."""
+
+
+class LaptopDisconnectedDuringOp(Exception):
+    """Raised when laptop SFTP disconnects mid-mount or mid-transfer."""
+
+
+@dataclass
+class BudgetInfo:
+    """Computed SSD staging capacity and remaining usable budget in bytes."""
+
+    free_bytes: int
+    staging_usage_bytes: int
+    safety_reserve_bytes: int
+    committed_remaining_bytes: int
+    max_theoretical_staging_bytes: int
+    available_budget_bytes: int
+
+
+def configure_logging(verbose: bool = False, use_syslog: bool = False) -> logging.Logger:
+    """Configure console logging and optional /dev/log syslog output."""
+    logger = logging.getLogger("qbt_orchestrator")
+    logger.handlers.clear()
+    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logger.propagate = False
+
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    stream_handler = logging.StreamHandler(sys.stderr)
+    stream_handler.setFormatter(formatter)
+    logger.addHandler(stream_handler)
+
+    if use_syslog and os.path.exists("/dev/log"):
+        try:
+            syslog_handler = logging.handlers.SysLogHandler(address="/dev/log")
+            syslog_handler.setFormatter(logging.Formatter("qbt-orchestrator: [%(levelname)s] %(message)s"))
+            logger.addHandler(syslog_handler)
+        except OSError:
+            pass
+
+    return logger
+
+
+def default_lock_path() -> Path:
+    """Return primary lock path under /run/user/<uid> or fallback under /tmp."""
+    uid = os.getuid()
+    run_dir = Path(f"/run/user/{uid}")
+    if run_dir.is_dir() and os.access(run_dir, os.W_OK | os.X_OK):
+        return run_dir / "qbt-orchestrator.lock"
+    return Path(f"/tmp/qbt-orchestrator-{uid}.lock")
+
+
+def acquire_lock(lock_path: Path | None = None) -> int | None:
+    """Acquire non-blocking exclusive flock; return fd or None if already locked."""
+    path = lock_path or default_lock_path()
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    except OSError:
+        fallback = Path(f"/tmp/qbt-orchestrator-{os.getuid()}.lock")
+        if path == fallback:
+            raise
+        fd = os.open(fallback, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+
+
+def load_json_file(path: Path) -> dict[str, Any]:
+    """Load and validate a JSON object from disk."""
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return data
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    """Load orchestrator configuration and validate essential fields."""
+    cfg = load_json_file(path)
+    required = [
+        "qbt_url",
+        "staging_dir",
+        "mount_dir",
+        "mount_script",
+        "laptop_host",
+        "laptop_port",
+        "laptop_user",
+        "laptop_remote_dir",
+        "ssh_key_path",
+        "known_hosts_path",
+        "disk_pause_threshold_gib",
+        "disk_resume_threshold_gib",
+        "staging_safety_reserve_gib",
+        "knapsack_unit_mib",
+        "recheck_cooldown_sec",
+        "tags",
+    ]
+    missing = [key for key in required if key not in cfg]
+    if missing:
+        raise ValueError(f"Missing keys in {path}: {', '.join(missing)}")
+    return cfg
+
+
+def load_credentials(path: Path) -> tuple[str, str]:
+    """Read WebUI credentials and verify both username and password are present."""
+    if not path.is_file():
+        raise QbtAuthError(f"Credentials file not found: {path}")
+    creds = load_json_file(path)
+    username = str(creds.get("username", "")).strip()
+    password = str(creds.get("password", ""))
+    if not username or not password:
+        raise QbtAuthError(f"Empty username or password in {path}")
+    return username, password
+
+
+def norm_path(path: str) -> str:
+    """Normalize filesystem paths so trailing-slash differences never break comparisons."""
+    return os.path.normpath(path) if path else ""
+
+
+def parse_tags(torrent: dict[str, Any]) -> set[str]:
+    """Parse comma-separated qBittorrent tags string into a normalized set."""
+    raw = torrent.get("tags", "") or ""
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def check_qbt_reachable(qbt_url: str, timeout: float = 3.0) -> None:
+    """Verify the qBittorrent WebUI TCP socket is listening before checking credentials."""
+    parsed = urllib.parse.urlparse(qbt_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return
+    except OSError as exc:
+        raise QbtUnavailableError(f"qBittorrent WebUI unreachable at {host}:{port}: {exc}") from exc
+
+
+class QbtClient:
+    """Stdlib-only qBittorrent WebAPI v2 client with WebAPI 2.11+ negotiation and dry-run support."""
+
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 10.0,
+        dry_run: bool = False,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.dry_run = dry_run
+        self.logger = logger or logging.getLogger("qbt_orchestrator")
+        self.cookie_jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookie_jar))
+        self._stop_ep = "/api/v2/torrents/stop"
+        self._start_ep = "/api/v2/torrents/start"
+
+    def _request(
+        self,
+        method: str,
+        endpoint: str,
+        params: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> str:
+        url = f"{self.base_url}{endpoint}"
+        if params:
+            url = f"{url}?{urllib.parse.urlencode(params)}"
+
+        encoded_body: bytes | None = None
+        if data is not None:
+            encoded_body = urllib.parse.urlencode(data).encode("utf-8")
+
+        headers = {
+            "Referer": self.base_url,
+            "Origin": self.base_url,
+        }
+        req = urllib.request.Request(url, data=encoded_body, headers=headers, method=method)
+        try:
+            with self.opener.open(req, timeout=self.timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403:
+                raise QbtAuthError(f"HTTP 403 Forbidden on {endpoint}") from exc
+            body = exc.read().decode("utf-8", errors="replace")
+            raise QbtApiError(f"HTTP {exc.code} on {endpoint}: {body}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise QbtUnavailableError(f"Connection failure calling {endpoint}: {exc}") from exc
+
+    def _mutate(self, description: str, endpoint: str, data: dict[str, Any]) -> None:
+        if self.dry_run:
+            self.logger.info("[DRY-RUN] %s (%s %s)", description, endpoint, data)
+            return
+        self._request("POST", endpoint, data=data)
+
+    def login(self, username: str, password: str) -> None:
+        """Authenticate session cookie against qBittorrent WebAPI."""
+        reply = self._request(
+            "POST",
+            "/api/v2/auth/login",
+            data={"username": username, "password": password},
+        ).strip()
+        if reply != "Ok.":
+            raise QbtAuthError(f"qBittorrent login rejected: {reply!r}")
+
+    def detect_api_version(self) -> tuple[int, int]:
+        """Query webapiVersion and pick stop/start (>= 2.11) vs pause/resume (< 2.11)."""
+        raw = self._request("GET", "/api/v2/app/webapiVersion").strip()
+        parts = raw.split(".")
+        try:
+            major = int(parts[0])
+            minor = int(parts[1]) if len(parts) > 1 else 0
+        except (ValueError, IndexError) as exc:
+            raise QbtApiError(f"Unexpected webapiVersion: {raw!r}") from exc
+
+        if (major, minor) >= (2, 11):
+            self._stop_ep = "/api/v2/torrents/stop"
+            self._start_ep = "/api/v2/torrents/start"
+        else:
+            self._stop_ep = "/api/v2/torrents/pause"
+            self._start_ep = "/api/v2/torrents/resume"
+        self.logger.debug("WebAPI version %s.%s -> stop=%s start=%s", major, minor, self._stop_ep, self._start_ep)
+        return (major, minor)
+
+    def get_torrents(self) -> list[dict[str, Any]]:
+        """Fetch all torrents from qBittorrent."""
+        raw = self._request("GET", "/api/v2/torrents/info")
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            raise QbtApiError("Expected list from torrents/info")
+        return data
+
+    def get_files(self, torrent_hash: str) -> list[dict[str, Any]]:
+        """Fetch file list for a torrent, ensuring each item carries an integer index."""
+        raw = self._request("GET", "/api/v2/torrents/files", params={"hash": torrent_hash})
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            raise QbtApiError(f"Expected list from torrents/files for {torrent_hash}")
+        for idx, item in enumerate(data):
+            if "index" not in item:
+                item["index"] = idx
+        return data
+
+    def stop_torrents(self, hashes: list[str]) -> None:
+        if not hashes:
+            return
+        self._mutate(f"Stop {len(hashes)} torrent(s)", self._stop_ep, {"hashes": "|".join(hashes)})
+
+    def start_torrents(self, hashes: list[str]) -> None:
+        if not hashes:
+            return
+        self._mutate(f"Start {len(hashes)} torrent(s)", self._start_ep, {"hashes": "|".join(hashes)})
+
+    def add_tags(self, hashes: list[str], tags: list[str]) -> None:
+        if not hashes or not tags:
+            return
+        self._mutate(
+            f"Add tags {tags} to {hashes}",
+            "/api/v2/torrents/addTags",
+            {"hashes": "|".join(hashes), "tags": ",".join(tags)},
+        )
+
+    def remove_tags(self, hashes: list[str], tags: list[str]) -> None:
+        if not hashes or not tags:
+            return
+        self._mutate(
+            f"Remove tags {tags} from {hashes}",
+            "/api/v2/torrents/removeTags",
+            {"hashes": "|".join(hashes), "tags": ",".join(tags)},
+        )
+
+    def swap_tag(self, torrent_hash: str, old_tag: str, new_tag: str) -> None:
+        """Promote tag safely by adding the new tag before removing the old tag."""
+        self.add_tags([torrent_hash], [new_tag])
+        self.remove_tags([torrent_hash], [old_tag])
+
+    def set_auto_management(self, hashes: list[str], enable: bool) -> None:
+        if not hashes:
+            return
+        self._mutate(
+            f"Set AutoTMM={enable} on {hashes}",
+            "/api/v2/torrents/setAutoManagement",
+            {"hashes": "|".join(hashes), "enable": "true" if enable else "false"},
+        )
+
+    def set_location(self, hashes: list[str], location: str) -> None:
+        if not hashes:
+            return
+        self._mutate(
+            f"Set location={location} on {hashes}",
+            "/api/v2/torrents/setLocation",
+            {"hashes": "|".join(hashes), "location": location},
+        )
+
+    def set_file_prio(self, torrent_hash: str, file_ids: list[int], priority: int) -> None:
+        if not file_ids:
+            return
+        for offset in range(0, len(file_ids), FILE_PRIO_CHUNK_SIZE):
+            chunk = file_ids[offset : offset + FILE_PRIO_CHUNK_SIZE]
+            self._mutate(
+                f"Set filePrio={priority} on {torrent_hash} ({len(chunk)} files)",
+                "/api/v2/torrents/filePrio",
+                {
+                    "hash": torrent_hash,
+                    "id": "|".join(str(fid) for fid in chunk),
+                    "priority": str(priority),
+                },
+            )
+
+    def recheck_torrents(self, hashes: list[str]) -> None:
+        if not hashes:
+            return
+        self._mutate(f"Recheck {hashes}", "/api/v2/torrents/recheck", {"hashes": "|".join(hashes)})
+
+
+class StateStore:
+    """Persistent JSON state store with atomic write and orphan garbage collection."""
+
+    def __init__(self, path: Path, dry_run: bool = False, logger: logging.Logger | None = None) -> None:
+        self.path = path
+        self.dry_run = dry_run
+        self.logger = logger or logging.getLogger("qbt_orchestrator")
+        self.data: dict[str, Any] = self._default_state()
+
+    @staticmethod
+    def _default_state() -> dict[str, Any]:
+        return {
+            "version": 1,
+            "disk_paused": False,
+            "disk_paused_hashes": [],
+            "queued_single_hashes": [],
+            "batches": {},
+            "recheck_cooldowns": {},
+        }
+
+    def load(self) -> dict[str, Any]:
+        """Load state from disk or initialize defaults if absent."""
+        if not self.path.exists():
+            self.data = self._default_state()
+            return self.data
+        loaded = load_json_file(self.path)
+        merged = self._default_state()
+        merged.update(loaded)
+        if not isinstance(merged.get("disk_paused_hashes"), list):
+            merged["disk_paused_hashes"] = []
+        if not isinstance(merged.get("queued_single_hashes"), list):
+            merged["queued_single_hashes"] = []
+        if not isinstance(merged.get("batches"), dict):
+            merged["batches"] = {}
+        if not isinstance(merged.get("recheck_cooldowns"), dict):
+            merged["recheck_cooldowns"] = {}
+        self.data = merged
+        return self.data
+
+    def save(self) -> None:
+        """Atomically persist state.json using temp file + fsync + os.replace."""
+        if self.dry_run:
+            self.logger.debug("[DRY-RUN] Skipping state.json write")
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.path.parent / f".{self.path.name}.tmp.{os.getpid()}"
+        payload = json.dumps(self.data, indent=2, sort_keys=True) + "\n"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self.path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    def garbage_collect(self, torrents_by_hash: dict[str, dict[str, Any]], tags: dict[str, str]) -> bool:
+        """Prune state references to removed or re-tagged torrents; return True if mutated."""
+        dirty = False
+        valid_hashes = set(torrents_by_hash.keys())
+        managed_dl_tags = {tags["single"], tags["batch"]}
+
+        cleaned_disk = []
+        for h in self.data["disk_paused_hashes"]:
+            if h not in valid_hashes:
+                dirty = True
+                continue
+            if not (parse_tags(torrents_by_hash[h]) & managed_dl_tags):
+                dirty = True
+                continue
+            cleaned_disk.append(h)
+        if len(cleaned_disk) != len(self.data["disk_paused_hashes"]):
+            self.data["disk_paused_hashes"] = cleaned_disk
+
+        cleaned_queued = []
+        for h in self.data["queued_single_hashes"]:
+            if h not in valid_hashes:
+                dirty = True
+                continue
+            t = torrents_by_hash[h]
+            if tags["single"] not in parse_tags(t) or t.get("progress", 0.0) >= 1.0 or t.get("state") not in STOPPED_STATES:
+                dirty = True
+                continue
+            cleaned_queued.append(h)
+        if len(cleaned_queued) != len(self.data["queued_single_hashes"]):
+            self.data["queued_single_hashes"] = cleaned_queued
+
+        for h in list(self.data["batches"].keys()):
+            if h not in valid_hashes or tags["batch"] not in parse_tags(torrents_by_hash[h]):
+                del self.data["batches"][h]
+                dirty = True
+
+        for h in list(self.data["recheck_cooldowns"].keys()):
+            if h not in valid_hashes:
+                del self.data["recheck_cooldowns"][h]
+                dirty = True
+
+        if dirty:
+            self.logger.info("Garbage-collected stale references from state.json")
+        return dirty
+
+
+def wait_until_stopped(
+    client: QbtClient,
+    torrent_hash: str,
+    timeout: float = 10.0,
+    interval: float = 0.5,
+) -> bool:
+    """Poll qBittorrent until torrent enters a stopped state."""
+    if client.dry_run:
+        return True
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for torrent in client.get_torrents():
+            if torrent.get("hash") == torrent_hash:
+                if torrent.get("state") in STOPPED_STATES:
+                    return True
+                break
+        time.sleep(interval)
+    return False
+
+
+def wait_for_location(
+    client: QbtClient,
+    torrent_hash: str,
+    target_dir: str,
+    timeout: float = 30.0,
+    interval: float = 1.0,
+) -> bool:
+    """Poll qBittorrent until save_path matches target_dir and state is not moving."""
+    if client.dry_run:
+        return True
+    target_norm = norm_path(target_dir)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for torrent in client.get_torrents():
+            if torrent.get("hash") == torrent_hash:
+                if norm_path(torrent.get("save_path", "")) == target_norm and torrent.get("state") != "moving":
+                    return True
+                break
+        time.sleep(interval)
+    return False
+
+
+def get_root_free_bytes(path: str = "/") -> int:
+    """Return available bytes on the filesystem containing path."""
+    return shutil.disk_usage(path).free
+
+
+def dir_allocated_bytes(root_dir: str) -> int:
+    """Sum actual allocated bytes on disk (st_blocks * 512) inside root_dir, deduplicating hardlinks."""
+    if not os.path.isdir(root_dir):
+        return 0
+    total = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    for dirpath, _, filenames in os.walk(root_dir):
+        for name in filenames:
+            full_path = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(full_path)
+            except OSError:
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen_inodes:
+                continue
+            seen_inodes.add(key)
+            total += st.st_blocks * 512
+    return total
+
+
+def file_allocated_bytes(save_path: str, rel_name: str) -> int:
+    """Return actual SSD bytes allocated for a torrent file or its .!qB incomplete file."""
+    total = 0
+    for candidate in (os.path.join(save_path, rel_name), os.path.join(save_path, rel_name + ".!qB")):
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            continue
+        total += st.st_blocks * 512
+    return total
+
+
+def fetch_files_cached(
+    client: QbtClient,
+    torrent_hash: str,
+    files_cache: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Return cached torrent file entries or query WebAPI once."""
+    if torrent_hash not in files_cache:
+        files_cache[torrent_hash] = client.get_files(torrent_hash)
+    return files_cache[torrent_hash]
+
+
+def compute_budget(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    torrents: list[dict[str, Any]],
+    client: QbtClient,
+    files_cache: dict[str, list[dict[str, Any]]],
+) -> BudgetInfo:
+    """Compute SSD free space, committed sparse growth remaining, and available staging budget."""
+    staging_dir = norm_path(config["staging_dir"])
+    free_bytes = get_root_free_bytes("/")
+    safety_reserve_bytes = int(float(config["staging_safety_reserve_gib"]) * GIB)
+    staging_usage_bytes = dir_allocated_bytes(staging_dir)
+    max_theoretical = max(0, free_bytes + staging_usage_bytes - safety_reserve_bytes)
+
+    tags = config["tags"]
+    queued_singles = set(state.get("queued_single_hashes", []))
+    disk_paused_hashes = set(state.get("disk_paused_hashes", []))
+    batches = state.get("batches", {})
+
+    committed_remaining = 0
+    for t in torrents:
+        h = t.get("hash", "")
+        t_tags = parse_tags(t)
+        save_path = norm_path(t.get("save_path", ""))
+        if save_path != staging_dir:
+            continue
+
+        if tags["single"] in t_tags and t.get("progress", 0.0) < 1.0:
+            t_state = t.get("state", "")
+            if h in queued_singles and t_state in STOPPED_STATES:
+                continue
+            if t_state not in STOPPED_STATES or h in disk_paused_hashes:
+                files = fetch_files_cached(client, h, files_cache)
+                for f in files:
+                    if f.get("priority", 0) > 0 and f.get("progress", 0.0) < 1.0:
+                        allocated = file_allocated_bytes(save_path, f["name"])
+                        committed_remaining += max(0, int(f.get("size", 0)) - allocated)
+        elif tags["batch"] in t_tags:
+            batch = batches.get(h)
+            if batch and batch.get("phase") == "downloading":
+                active_set = set(batch.get("active_batch_indices", []))
+                if active_set:
+                    files = fetch_files_cached(client, h, files_cache)
+                    for f in files:
+                        if f["index"] in active_set and f.get("progress", 0.0) < 1.0:
+                            allocated = file_allocated_bytes(save_path, f["name"])
+                            committed_remaining += max(0, int(f.get("size", 0)) - allocated)
+
+    available_budget = max(0, free_bytes - safety_reserve_bytes - committed_remaining)
+    return BudgetInfo(
+        free_bytes=free_bytes,
+        staging_usage_bytes=staging_usage_bytes,
+        safety_reserve_bytes=safety_reserve_bytes,
+        committed_remaining_bytes=committed_remaining,
+        max_theoretical_staging_bytes=max_theoretical,
+        available_budget_bytes=available_budget,
+    )
+
+
+def run_disk_guard(
+    config: dict[str, Any],
+    state_store: StateStore,
+    torrents: list[dict[str, Any]],
+    client: QbtClient,
+    free_bytes: int,
+    logger: logging.Logger,
+) -> bool:
+    """Protect SSD via hysteresis: pause below 10 GiB, resume only disk-paused torrents at >= 15 GiB."""
+    free_gib = free_bytes / GIB
+    pause_gib = float(config["disk_pause_threshold_gib"])
+    resume_gib = float(config["disk_resume_threshold_gib"])
+    tags = config["tags"]
+    managed_dl_tags = {tags["single"], tags["batch"]}
+    state = state_store.data
+    torrents_by_hash = {t["hash"]: t for t in torrents}
+
+    if free_gib < pause_gib:
+        to_pause: list[str] = []
+        for t in torrents:
+            h = t["hash"]
+            t_tags = parse_tags(t)
+            if not (t_tags & managed_dl_tags):
+                continue
+            t_state = t.get("state", "")
+            if t_state == "moving" or t_state not in ACTIVE_DL_STATES:
+                continue
+            to_pause.append(h)
+
+        if to_pause:
+            logger.warning(
+                "Root free space %.2f GiB < %.2f GiB; pausing %d managed torrent(s)",
+                free_gib,
+                pause_gib,
+                len(to_pause),
+            )
+            client.stop_torrents(to_pause)
+            existing = set(state["disk_paused_hashes"])
+            for h in to_pause:
+                if h not in existing:
+                    state["disk_paused_hashes"].append(h)
+                    existing.add(h)
+        elif not state["disk_paused"]:
+            logger.warning("Root free space %.2f GiB < %.2f GiB; holding new downloads", free_gib, pause_gib)
+
+        changed = not state["disk_paused"] or bool(to_pause)
+        if changed:
+            state["disk_paused"] = True
+            state_store.save()
+        return changed
+
+    if free_gib >= resume_gib and state.get("disk_paused"):
+        to_resume: list[str] = []
+        batches = state.get("batches", {})
+        files_cache: dict[str, list[dict[str, Any]]] = {}
+
+        for h in state.get("disk_paused_hashes", []):
+            t = torrents_by_hash.get(h)
+            if not t:
+                continue
+            t_tags = parse_tags(t)
+            if not (t_tags & managed_dl_tags):
+                continue
+            if t.get("state") not in STOPPED_DL_STATES:
+                continue
+
+            if tags["single"] in t_tags:
+                if t.get("progress", 0.0) < 1.0:
+                    to_resume.append(h)
+            elif tags["batch"] in t_tags:
+                batch = batches.get(h)
+                if batch and batch.get("phase") == "downloading":
+                    active = set(batch.get("active_batch_indices", []))
+                    if active:
+                        files_map = {f["index"]: f for f in fetch_files_cached(client, h, files_cache)}
+                        if any(files_map.get(i, {}).get("progress", 0.0) < 1.0 for i in active):
+                            to_resume.append(h)
+
+        logger.info(
+            "Root free space %.2f GiB >= %.2f GiB; clearing disk guard and resuming %d torrent(s)",
+            free_gib,
+            resume_gib,
+            len(to_resume),
+        )
+        if to_resume:
+            client.start_torrents(to_resume)
+        state["disk_paused_hashes"] = []
+        state["disk_paused"] = False
+        state_store.save()
+        return True
+
+    return False
+
+
+def select_batch(candidates: list[tuple[int, int]], budget_bytes: int, unit_mib: int = 16) -> list[int]:
+    """Select the largest-byte subset of (index, size) fitting within budget_bytes."""
+    zero_ids = [idx for idx, size in candidates if size <= 0]
+    fitting = [(idx, size) for idx, size in candidates if 0 < size <= budget_bytes]
+
+    if not fitting:
+        return sorted(zero_ids)
+
+    def ffd_select(items: list[tuple[int, int]], limit: int) -> tuple[list[int], int]:
+        chosen: list[int] = []
+        total = 0
+        for idx, size in sorted(items, key=lambda item: (-item[1], item[0])):
+            if total + size <= limit:
+                chosen.append(idx)
+                total += size
+        return chosen, total
+
+    ffd_ids, ffd_total = ffd_select(fitting, budget_bytes)
+
+    if len(fitting) <= 500:
+        unit = max(1, int(unit_mib)) * MIB
+        cap = budget_bytes // unit
+        dp_items = [
+            (idx, size, (size + unit - 1) // unit)
+            for idx, size in fitting
+            if ((size + unit - 1) // unit) <= cap
+        ]
+
+        dp_ids: list[int] = []
+        dp_total = 0
+        if dp_items and cap > 0:
+            dp = [0] * (cap + 1)
+            masks = [0] * (cap + 1)
+            for pos, (_, size, weight) in enumerate(dp_items):
+                bit = 1 << pos
+                for c in range(cap, weight - 1, -1):
+                    cand_val = dp[c - weight] + size
+                    if cand_val > dp[c]:
+                        dp[c] = cand_val
+                        masks[c] = masks[c - weight] | bit
+
+            best_c = max(range(cap + 1), key=lambda c: dp[c])
+            best_mask = masks[best_c]
+            dp_ids = [dp_items[pos][0] for pos in range(len(dp_items)) if best_mask & (1 << pos)]
+            dp_total = sum(dp_items[pos][1] for pos in range(len(dp_items)) if best_mask & (1 << pos))
+
+            chosen_set = set(dp_ids)
+            for idx, size in sorted(fitting, key=lambda item: (-item[1], item[0])):
+                if idx not in chosen_set and dp_total + size <= budget_bytes:
+                    dp_ids.append(idx)
+                    chosen_set.add(idx)
+                    dp_total += size
+
+        best_ids = dp_ids if dp_total >= ffd_total else ffd_ids
+    else:
+        best_ids = ffd_ids
+
+    return sorted(set(best_ids) | set(zero_ids))
+
+
+def ensure_save_path(
+    client: QbtClient,
+    torrent: dict[str, Any],
+    target_dir: str,
+    logger: logging.Logger,
+) -> bool:
+    """Move a torrent's save_path to target_dir if needed; return False if still moving/pending."""
+    h = torrent["hash"]
+    if norm_path(torrent.get("save_path", "")) == norm_path(target_dir):
+        return True
+    if torrent.get("state") == "moving":
+        logger.info("Torrent %s is still moving to %s; deferring", h, target_dir)
+        return False
+    if torrent.get("state") not in STOPPED_STATES:
+        client.stop_torrents([h])
+        if not wait_until_stopped(client, h, timeout=10.0):
+            logger.info("Torrent %s did not stop before setLocation; deferring", h)
+            return False
+    if torrent.get("auto_tmm"):
+        client.set_auto_management([h], False)
+    client.set_location([h], target_dir)
+    if not client.dry_run and not wait_for_location(client, h, target_dir, timeout=10.0):
+        logger.info("Torrent %s still relocating to %s; deferring triage", h, target_dir)
+        return False
+    return True
+
+
+def run_triage(
+    config: dict[str, Any],
+    state_store: StateStore,
+    torrents: list[dict[str, Any]],
+    client: QbtClient,
+    budget: BudgetInfo,
+    files_cache: dict[str, list[dict[str, Any]]],
+    logger: logging.Logger,
+) -> bool:
+    """Classify torrents carrying the intake tag ('auto') into too-big, auto-single, or auto-batch."""
+    tags = config["tags"]
+    intake_tag = tags["intake"]
+    managed_targets = {tags["single"], tags["batch"], tags["too_big"], tags["seed"]}
+    staging_dir = config["staging_dir"]
+    state = state_store.data
+    changed = False
+
+    for t in torrents:
+        h = t["hash"]
+        t_tags = parse_tags(t)
+        if intake_tag not in t_tags:
+            continue
+
+        if t_tags & managed_targets:
+            logger.info("Cleaning leftover intake tag %r from already-promoted torrent %s", intake_tag, h)
+            client.remove_tags([h], [intake_tag])
+            changed = True
+            continue
+
+        files = fetch_files_cached(client, h, files_cache)
+        if not files or int(t.get("total_size", 0)) <= 0:
+            logger.debug("Torrent %s awaiting metadata; skipping triage", h)
+            continue
+
+        wanted_files = [f for f in files if f.get("priority", 0) > 0]
+        if not wanted_files:
+            if t.get("state") not in STOPPED_STATES:
+                client.stop_torrents([h])
+            logger.debug("Torrent %s has no wanted files (all priority=0); keeping stopped", h)
+            continue
+
+        if not ensure_save_path(client, t, staging_dir, logger):
+            continue
+
+        wanted_indices = [f["index"] for f in wanted_files]
+        wanted_total = sum(int(f.get("size", 0)) for f in wanted_files)
+        max_single_file = max(int(f.get("size", 0)) for f in wanted_files)
+
+        if max_single_file > budget.max_theoretical_staging_bytes:
+            logger.warning(
+                "Torrent %s (%s) max file %.2f GiB > max staging %.2f GiB -> %s",
+                h,
+                t.get("name", ""),
+                max_single_file / GIB,
+                budget.max_theoretical_staging_bytes / GIB,
+                tags["too_big"],
+            )
+            if t.get("state") not in STOPPED_STATES:
+                client.stop_torrents([h])
+            client.swap_tag(h, intake_tag, tags["too_big"])
+            changed = True
+            continue
+
+        if wanted_total <= budget.max_theoretical_staging_bytes:
+            logger.info(
+                "Torrent %s (%s) size %.2f GiB fits staging -> %s",
+                h,
+                t.get("name", ""),
+                wanted_total / GIB,
+                tags["single"],
+            )
+            client.swap_tag(h, intake_tag, tags["single"])
+            changed = True
+            if not state["disk_paused"] and wanted_total <= budget.available_budget_bytes:
+                client.start_torrents([h])
+                budget.available_budget_bytes = max(0, budget.available_budget_bytes - wanted_total)
+            else:
+                if t.get("state") not in STOPPED_STATES:
+                    client.stop_torrents([h])
+                if h not in state["queued_single_hashes"]:
+                    state["queued_single_hashes"].append(h)
+                state_store.save()
+            continue
+
+        logger.info(
+            "Torrent %s (%s) total %.2f GiB > max staging %.2f GiB -> %s (%d wanted files)",
+            h,
+            t.get("name", ""),
+            wanted_total / GIB,
+            budget.max_theoretical_staging_bytes / GIB,
+            tags["batch"],
+            len(wanted_indices),
+        )
+        if t.get("state") not in STOPPED_STATES:
+            client.stop_torrents([h])
+        client.swap_tag(h, intake_tag, tags["batch"])
+        state["batches"][h] = {
+            "name": t.get("name", h),
+            "wanted_indices": wanted_indices,
+            "delivered_indices": [],
+            "active_batch_indices": [],
+            "phase": "selecting",
+        }
+        state_store.save()
+        changed = True
+
+    return changed
+
+
+def run_allocation(
+    config: dict[str, Any],
+    state_store: StateStore,
+    torrents: list[dict[str, Any]],
+    client: QbtClient,
+    budget: BudgetInfo,
+    files_cache: dict[str, list[dict[str, Any]]],
+    logger: logging.Logger,
+) -> None:
+    """Start queued auto-single torrents and allocate new batches for auto-batch torrents."""
+    state = state_store.data
+    if state.get("disk_paused"):
+        logger.debug("Disk guard active; skipping allocation")
+        return
+
+    tags = config["tags"]
+    staging_dir = norm_path(config["staging_dir"])
+    torrents_by_hash = {t["hash"]: t for t in torrents}
+
+    for h in list(state.get("queued_single_hashes", [])):
+        t = torrents_by_hash.get(h)
+        if not t or tags["single"] not in parse_tags(t) or t.get("progress", 0.0) >= 1.0:
+            state["queued_single_hashes"].remove(h)
+            state_store.save()
+            continue
+        if t.get("state") not in STOPPED_STATES:
+            continue
+
+        files = fetch_files_cached(client, h, files_cache)
+        save_path = norm_path(t.get("save_path", staging_dir)) or staging_dir
+        remaining = sum(
+            max(0, int(f.get("size", 0)) - file_allocated_bytes(save_path, f["name"]))
+            for f in files
+            if f.get("priority", 0) > 0 and f.get("progress", 0.0) < 1.0
+        )
+        if remaining <= budget.available_budget_bytes:
+            logger.info(
+                "Starting queued auto-single torrent %s (%.2f GiB remaining <= %.2f GiB budget)",
+                h,
+                remaining / GIB,
+                budget.available_budget_bytes / GIB,
+            )
+            client.start_torrents([h])
+            state["queued_single_hashes"].remove(h)
+            budget.available_budget_bytes = max(0, budget.available_budget_bytes - remaining)
+            state_store.save()
+
+    for t in torrents:
+        h = t["hash"]
+        if tags["batch"] not in parse_tags(t):
+            continue
+
+        if h not in state["batches"]:
+            if t.get("state") in STOPPED_STATES:
+                files = fetch_files_cached(client, h, files_cache)
+                wanted = [f["index"] for f in files if f.get("priority", 0) > 0]
+                if not wanted:
+                    wanted = [f["index"] for f in files]
+                logger.warning("Reconstructed missing batch state for stopped torrent %s", h)
+                state["batches"][h] = {
+                    "name": t.get("name", h),
+                    "wanted_indices": wanted,
+                    "delivered_indices": [],
+                    "active_batch_indices": [],
+                    "phase": "selecting",
+                }
+                state_store.save()
+            else:
+                logger.warning("Batch torrent %s missing from state.json while active; skipping", h)
+                continue
+
+        batch = state["batches"][h]
+        if batch.get("phase") != "selecting":
+            continue
+
+        delivered_set = set(batch.get("delivered_indices", []))
+        pending = [i for i in batch.get("wanted_indices", []) if i not in delivered_set]
+        if not pending:
+            batch["phase"] = "finalizing"
+            state_store.save()
+            continue
+
+        if budget.available_budget_bytes <= 0:
+            logger.info("No staging budget available for batch torrent %s; waiting for drain", h)
+            continue
+
+        files = fetch_files_cached(client, h, files_cache)
+        files_map = {f["index"]: f for f in files}
+        candidates = [(i, int(files_map[i].get("size", 0))) for i in pending if i in files_map]
+        selected = select_batch(candidates, budget.available_budget_bytes, int(config["knapsack_unit_mib"]))
+        if not selected:
+            logger.info(
+                "No pending file in batch %s fits current staging budget (%.2f GiB); waiting for drain",
+                h,
+                budget.available_budget_bytes / GIB,
+            )
+            continue
+
+        selected_set = set(selected)
+        unselected = sorted(set(files_map.keys()) - selected_set)
+        client.set_file_prio(h, sorted(selected_set), 1)
+        if unselected:
+            client.set_file_prio(h, unselected, 0)
+
+        batch["active_batch_indices"] = sorted(selected_set)
+        batch["phase"] = "downloading"
+        state_store.save()
+
+        client.start_torrents([h])
+        selected_bytes = sum(int(files_map[i].get("size", 0)) for i in selected_set)
+        budget.available_budget_bytes = max(0, budget.available_budget_bytes - selected_bytes)
+        logger.info(
+            "Allocated %d file(s) (%.2f GiB) for batch %s; remaining budget %.2f GiB",
+            len(selected_set),
+            selected_bytes / GIB,
+            h,
+            budget.available_budget_bytes / GIB,
+        )
+
+
+def probe_laptop(host: str, port: int, timeout: float = 2.0) -> bool:
+    """Check whether laptop SFTP port is accepting TCP connections."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def is_mounted(mount_dir: str) -> bool:
+    """Verify mount_dir is mounted and responsive via mountpoint + bounded ls."""
+    mp = subprocess.run(
+        ["mountpoint", "-q", mount_dir],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if mp.returncode != 0:
+        return False
+    ls_proc = subprocess.run(
+        ["timeout", "3", "ls", mount_dir],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return ls_proc.returncode == 0
+
+
+def ensure_mounted(config: dict[str, Any], dry_run: bool, logger: logging.Logger) -> bool:
+    """Ensure SFTP sshfs mount is active; launch mount-torrents in its own user scope if needed."""
+    mount_dir = config["mount_dir"]
+    if is_mounted(mount_dir):
+        return True
+
+    if dry_run:
+        logger.info("[DRY-RUN] Would mount %s via %s", mount_dir, config["mount_script"])
+        return True
+
+    mount_script = config["mount_script"]
+    if shutil.which("systemd-run"):
+        cmd = [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "--quiet",
+            "--description=SFTP mount for laptop torrents",
+            "--",
+            mount_script,
+        ]
+    else:
+        cmd = [mount_script]
+
+    logger.info("Mounting laptop SFTP directory at %s", mount_dir)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, close_fds=True, check=False)
+    if proc.returncode != 0 or not is_mounted(mount_dir):
+        if not probe_laptop(config["laptop_host"], int(config["laptop_port"])):
+            raise LaptopDisconnectedDuringOp("Laptop went offline during mount attempt")
+        logger.error("Failed to mount %s (rc=%d): %s %s", mount_dir, proc.returncode, proc.stdout.strip(), proc.stderr.strip())
+        return False
+    return True
+
+
+def build_sftp_destination(config: dict[str, Any]) -> str:
+    """Build rclone SFTP connection string compatible with ForceCommand internal-sftp."""
+    return (
+        f":sftp,host={config['laptop_host']},port={int(config['laptop_port'])},"
+        f"user={config['laptop_user']},key_file={config['ssh_key_path']},"
+        f"known_hosts_file={config['known_hosts_path']},"
+        f"shell_type=none,disable_hashcheck=true,md5sum_command=none,sha1sum_command=none:"
+        f"{config['laptop_remote_dir']}"
+    )
+
+
+def run_rclone_move(
+    config: dict[str, Any],
+    rel_names: list[str],
+    logger: logging.Logger,
+) -> subprocess.CompletedProcess[str]:
+    """Run rclone move using --files-from-raw from staging_dir to laptop SFTP destination."""
+    staging_dir = config["staging_dir"]
+    sftp_dest = build_sftp_destination(config)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="qbt-rclone-", suffix=".txt", delete=False) as tf:
+        tf.write("\n".join(rel_names) + "\n")
+        tmp_list_path = tf.name
+
+    try:
+        cmd = [
+            "rclone",
+            "move",
+            staging_dir,
+            sftp_dest,
+            "--files-from-raw",
+            tmp_list_path,
+            "--transfers",
+            "2",
+            "--checkers",
+            "2",
+            "--retries",
+            "3",
+            "--low-level-retries",
+            "5",
+            "--contimeout",
+            "15s",
+            "--timeout",
+            "60s",
+            "--stats-one-line",
+            "--log-level",
+            "INFO",
+        ]
+        logger.info("Executing rclone move for %d file(s)", len(rel_names))
+        return subprocess.run(cmd, capture_output=True, text=True, close_fds=True, check=False)
+    finally:
+        try:
+            os.unlink(tmp_list_path)
+        except OSError:
+            pass
+
+
+def cleanup_torrent_staging_residuals(
+    staging_dir: str,
+    torrent: dict[str, Any],
+    files_map: dict[int, dict[str, Any]],
+    remove_parts: bool,
+    logger: logging.Logger,
+) -> None:
+    """Remove per-hash .parts (only when no files deselected) and empty torrent subdirectories."""
+    candidate_dirs: set[str] = set()
+    top_dirs: set[str] = set()
+    staging_path = Path(staging_dir)
+
+    for f in files_map.values():
+        rel = Path(f["name"])
+        if len(rel.parts) > 1:
+            top_dirs.add(str(staging_path / rel.parts[0]))
+        parent = rel.parent
+        while parent != Path("."):
+            candidate_dirs.add(str(staging_path / parent))
+            parent = parent.parent
+
+    if remove_parts:
+        candidate_hashes = {
+            val
+            for val in (
+                torrent.get("hash"),
+                torrent.get("infohash_v1"),
+                torrent.get("infohash_v2"),
+            )
+            if val
+        }
+        search_roots = [staging_dir] + sorted(top_dirs)
+        for root in search_roots:
+            for th in candidate_hashes:
+                parts_path = os.path.join(root, f".{th}.parts")
+                if os.path.isfile(parts_path):
+                    try:
+                        os.unlink(parts_path)
+                        logger.info("Removed completed torrent parts file %s", parts_path)
+                    except OSError as exc:
+                        logger.warning("Could not remove %s: %s", parts_path, exc)
+
+    for directory in sorted(candidate_dirs, key=lambda p: len(Path(p).parts), reverse=True):
+        if norm_path(directory) == norm_path(staging_dir):
+            continue
+        try:
+            os.rmdir(directory)
+        except OSError:
+            pass
+
+
+def drain_single_torrents(
+    config: dict[str, Any],
+    torrents: list[dict[str, Any]],
+    client: QbtClient,
+    logger: logging.Logger,
+) -> None:
+    """Move completed auto-single torrents to mount_dir and promote to seed-laptop once relocated."""
+    tags = config["tags"]
+    mount_dir = config["mount_dir"]
+    mount_norm = norm_path(mount_dir)
+
+    for t in torrents:
+        h = t["hash"]
+        if tags["single"] not in parse_tags(t):
+            continue
+        if t.get("progress", 0.0) < 1.0:
+            continue
+        if t.get("state") in CHECKING_OR_MOVING_STATES:
+            continue
+
+        if norm_path(t.get("save_path", "")) == mount_norm:
+            logger.info("auto-single torrent %s relocated; promoting to %s", h, tags["seed"])
+            client.swap_tag(h, tags["single"], tags["seed"])
+        else:
+            logger.info("Moving completed auto-single torrent %s to %s", h, mount_dir)
+            if t.get("auto_tmm"):
+                client.set_auto_management([h], False)
+            client.set_location([h], mount_dir)
+
+
+def drain_batch_torrents(
+    config: dict[str, Any],
+    state_store: StateStore,
+    torrents: list[dict[str, Any]],
+    client: QbtClient,
+    files_cache: dict[str, list[dict[str, Any]]],
+    logger: logging.Logger,
+) -> tuple[bool, bool]:
+    """Drain completed auto-batch chunks via rclone move and finalize completed torrents."""
+    tags = config["tags"]
+    staging_dir = config["staging_dir"]
+    mount_dir = config["mount_dir"]
+    state = state_store.data
+    torrents_by_hash = {t["hash"]: t for t in torrents}
+
+    drained_any = False
+    had_error = False
+
+    for h in list(state.get("batches", {}).keys()):
+        t = torrents_by_hash.get(h)
+        if not t or tags["batch"] not in parse_tags(t):
+            continue
+        if t.get("state") in CHECKING_OR_MOVING_STATES:
+            continue
+
+        batch = state["batches"][h]
+        files = fetch_files_cached(client, h, files_cache)
+        files_map = {f["index"]: f for f in files}
+
+        if batch.get("phase") == "downloading":
+            active = batch.get("active_batch_indices", [])
+            if not active:
+                batch["phase"] = "selecting"
+                state_store.save()
+                continue
+            if not all(i in files_map and files_map[i].get("progress", 0.0) >= 1.0 for i in active):
+                continue
+
+            if client.dry_run:
+                logger.info(
+                    "[DRY-RUN] Batch %s active chunk (%d files) completed; would stop, zero filePrio, and drain",
+                    h,
+                    len(active),
+                )
+                continue
+
+            if t.get("state") not in STOPPED_STATES:
+                client.stop_torrents([h])
+                if not wait_until_stopped(client, h, timeout=10.0):
+                    logger.warning("Torrent %s did not stop in time; deferring batch drain", h)
+                    continue
+                t["state"] = "stoppedDL"
+
+            qb_still_present = [
+                os.path.join(staging_dir, files_map[i]["name"] + ".!qB")
+                for i in active
+                if os.path.exists(os.path.join(staging_dir, files_map[i]["name"] + ".!qB"))
+            ]
+            if qb_still_present:
+                logger.warning("Incomplete .!qB file still present (%s); deferring drain", qb_still_present[0])
+                continue
+
+            client.set_file_prio(h, active, 0)
+            batch["phase"] = "draining"
+            state_store.save()
+
+        if batch.get("phase") == "draining":
+            if client.dry_run:
+                logger.info("[DRY-RUN] Would drain batch %s via rclone move", h)
+                continue
+
+            if t.get("state") not in STOPPED_STATES:
+                client.stop_torrents([h])
+                if not wait_until_stopped(client, h, timeout=10.0):
+                    logger.warning("Torrent %s did not stop in time before draining", h)
+                    continue
+                t["state"] = "stoppedDL"
+
+            active = batch.get("active_batch_indices", [])
+            to_move: list[tuple[int, str]] = []
+            already_delivered: set[int] = set()
+            missing_indices: set[int] = set()
+            bad_file = False
+
+            for i in active:
+                if i not in files_map:
+                    missing_indices.add(i)
+                    continue
+                rel_name = files_map[i]["name"]
+                if rel_name.endswith(".parts") or rel_name.endswith(".!qB"):
+                    logger.error("Refusing to transfer internal qBittorrent file %s", rel_name)
+                    bad_file = True
+                    had_error = True
+                    break
+                src_path = os.path.join(staging_dir, rel_name)
+                dst_path = os.path.join(mount_dir, rel_name)
+                expected_size = int(files_map[i].get("size", 0))
+                if os.path.isfile(src_path):
+                    to_move.append((i, rel_name))
+                elif os.path.isfile(dst_path) and os.path.getsize(dst_path) == expected_size:
+                    already_delivered.add(i)
+                else:
+                    logger.warning("Batch file %s missing on both staging and laptop; re-queuing", rel_name)
+                    missing_indices.add(i)
+
+            if bad_file:
+                continue
+
+            confirmed_delivered: set[int] = set()
+            unverified_indices: list[int] = []
+            if to_move:
+                proc = run_rclone_move(config, [rel for _, rel in to_move], logger)
+                if proc.returncode != 0:
+                    if not probe_laptop(config["laptop_host"], int(config["laptop_port"])):
+                        raise LaptopDisconnectedDuringOp(
+                            f"Laptop disconnected during rclone move for {h} (rc={proc.returncode})"
+                        )
+                    logger.error(
+                        "rclone move failed for %s (rc=%d): %s %s",
+                        h,
+                        proc.returncode,
+                        proc.stdout.strip(),
+                        proc.stderr.strip(),
+                    )
+                    had_error = True
+                    continue
+
+                for i, rel_name in to_move:
+                    src_path = os.path.join(staging_dir, rel_name)
+                    dst_path = os.path.join(mount_dir, rel_name)
+                    expected_size = int(files_map[i].get("size", 0))
+                    # Allow up to 6s for sshfs cache_timeout=5 negative dentry expiration after SFTP write
+                    if not os.path.exists(src_path) and not os.path.exists(dst_path):
+                        deadline = time.monotonic() + 6.0
+                        while time.monotonic() < deadline and not os.path.exists(dst_path):
+                            time.sleep(0.5)
+                    if not os.path.exists(src_path) and os.path.isfile(dst_path) and os.path.getsize(dst_path) == expected_size:
+                        confirmed_delivered.add(i)
+                    else:
+                        logger.error("Post-move verification failed for %s", rel_name)
+                        unverified_indices.append(i)
+                        had_error = True
+
+            if unverified_indices:
+                batch["delivered_indices"] = sorted(
+                    set(batch.get("delivered_indices", [])) | already_delivered | confirmed_delivered
+                )
+                batch["active_batch_indices"] = sorted(unverified_indices)
+                state_store.save()
+                continue
+
+            new_delivered = set(batch.get("delivered_indices", [])) | already_delivered | confirmed_delivered
+            batch["delivered_indices"] = sorted(new_delivered)
+            batch["active_batch_indices"] = []
+            if new_delivered >= set(batch.get("wanted_indices", [])):
+                batch["phase"] = "finalizing"
+            else:
+                batch["phase"] = "selecting"
+            state_store.save()
+            drained_any = True
+
+        if batch.get("phase") == "finalizing":
+            if client.dry_run:
+                logger.info("[DRY-RUN] Would finalize batch %s into %s", h, tags["seed"])
+                continue
+
+            if t.get("state") not in STOPPED_STATES:
+                client.stop_torrents([h])
+                if not wait_until_stopped(client, h, timeout=10.0):
+                    logger.warning("Torrent %s did not stop before finalization", h)
+                    continue
+                t["state"] = "stoppedDL"
+
+            wanted_set = set(batch.get("wanted_indices", []))
+            leftover = [
+                files_map[i]["name"]
+                for i in wanted_set
+                if i in files_map
+                and (
+                    os.path.exists(os.path.join(staging_dir, files_map[i]["name"]))
+                    or os.path.exists(os.path.join(staging_dir, files_map[i]["name"] + ".!qB"))
+                )
+            ]
+            if leftover:
+                logger.error("Cannot finalize %s: wanted files still in staging (%s)", h, leftover[0])
+                had_error = True
+                continue
+
+            all_indices = set(files_map.keys())
+            cleanup_torrent_staging_residuals(
+                staging_dir=staging_dir,
+                torrent=t,
+                files_map=files_map,
+                remove_parts=(wanted_set == all_indices),
+                logger=logger,
+            )
+
+            if norm_path(t.get("save_path", "")) != norm_path(mount_dir):
+                if t.get("auto_tmm"):
+                    client.set_auto_management([h], False)
+                client.set_location([h], mount_dir)
+                if not wait_for_location(client, h, mount_dir, timeout=30.0):
+                    logger.info("Finalization setLocation still moving for %s; will finish next cycle", h)
+                    continue
+
+            client.set_file_prio(h, sorted(wanted_set), 1)
+            unwanted = sorted(all_indices - wanted_set)
+            if unwanted:
+                client.set_file_prio(h, unwanted, 0)
+
+            client.recheck_torrents([h])
+            client.swap_tag(h, tags["batch"], tags["seed"])
+            del state["batches"][h]
+            state_store.save()
+            logger.info("Finalized batch torrent %s -> %s", h, tags["seed"])
+
+    return drained_any, had_error
+
+
+def pause_seed_torrents(
+    torrents: list[dict[str, Any]],
+    seed_tag: str,
+    client: QbtClient,
+    logger: logging.Logger,
+) -> int:
+    """Stop all seed-laptop torrents that are not already stopped."""
+    to_stop = [
+        t["hash"]
+        for t in torrents
+        if seed_tag in parse_tags(t) and t.get("state") not in STOPPED_STATES
+    ]
+    if to_stop:
+        logger.info("Stopping %d %s torrent(s)", len(to_stop), seed_tag)
+        client.stop_torrents(to_stop)
+    return len(to_stop)
+
+
+def manage_seed_torrents(
+    config: dict[str, Any],
+    state_store: StateStore,
+    torrents: list[dict[str, Any]],
+    client: QbtClient,
+    files_cache: dict[str, list[dict[str, Any]]],
+    logger: logging.Logger,
+) -> None:
+    """Start complete seed-laptop torrents and recover errored/missingFiles ones with cooldown."""
+    tags = config["tags"]
+    seed_tag = tags["seed"]
+    mount_dir = config["mount_dir"]
+    cooldown = int(config["recheck_cooldown_sec"])
+    now = time.time()
+    state = state_store.data
+
+    to_start: list[str] = []
+    for t in torrents:
+        h = t["hash"]
+        if seed_tag not in parse_tags(t):
+            continue
+        t_state = t.get("state", "")
+        if t_state in CHECKING_OR_MOVING_STATES:
+            continue
+
+        progress = float(t.get("progress", 0.0))
+        if t_state in RECOVERY_STATES or (t_state in STOPPED_DL_STATES and progress < 1.0):
+            files = fetch_files_cached(client, h, files_cache)
+            selected_files = [f for f in files if f.get("priority", 0) > 0]
+            if not selected_files:
+                selected_files = files
+            exists_on_mount = any(
+                os.path.exists(os.path.join(mount_dir, f["name"]))
+                for f in selected_files
+            )
+            if not exists_on_mount:
+                logger.warning("Skipping recheck for %s: no files present under %s", h, mount_dir)
+                continue
+
+            last_recheck = float(state["recheck_cooldowns"].get(h, 0.0))
+            if now - last_recheck >= cooldown:
+                logger.info("Triggering recovery recheck for %s (state=%s)", h, t_state)
+                client.recheck_torrents([h])
+                state["recheck_cooldowns"][h] = now
+                state_store.save()
+            else:
+                logger.debug("Recheck cooldown active for %s; skipping", h)
+        elif t_state in STOPPED_UP_STATES and progress >= 1.0:
+            to_start.append(h)
+
+    if to_start:
+        logger.info("Starting %d %s torrent(s) for seeding", len(to_start), seed_tag)
+        client.start_torrents(to_start)
+
+
+def run_on_disconnect(
+    config_path: Path,
+    credentials_path: Path,
+    logger: logging.Logger,
+) -> int:
+    """Fast lock-free disconnect handler invoked by mount-torrents cleanup."""
+    try:
+        config = load_config(config_path)
+        check_qbt_reachable(config["qbt_url"], timeout=3.0)
+        username, password = load_credentials(credentials_path)
+        client = QbtClient(config["qbt_url"], timeout=3.0, dry_run=False, logger=logger)
+        client.login(username, password)
+        client.detect_api_version()
+        torrents = client.get_torrents()
+        pause_seed_torrents(torrents, config["tags"]["seed"], client, logger)
+        return 0
+    except QbtUnavailableError as exc:
+        logger.info("On-disconnect skipped (qBittorrent unavailable): %s", exc)
+        return 0
+    except QbtAuthError as exc:
+        logger.error("On-disconnect auth error: %s", exc)
+        return 1
+    except Exception as exc:
+        logger.error("On-disconnect unexpected error: %s", exc)
+        return 1
+
+
+def run_cycle(
+    config: dict[str, Any],
+    state_store: StateStore,
+    client: QbtClient,
+    logger: logging.Logger,
+) -> int:
+    """Execute one full orchestrator cycle across disk guard, triage/allocation, and laptop sync."""
+    torrents = client.get_torrents()
+    torrents_by_hash = {t["hash"]: t for t in torrents}
+    if state_store.garbage_collect(torrents_by_hash, config["tags"]):
+        state_store.save()
+
+    files_cache: dict[str, list[dict[str, Any]]] = {}
+    budget = compute_budget(config, state_store.data, torrents, client, files_cache)
+
+    disk_guard_changed = run_disk_guard(config, state_store, torrents, client, budget.free_bytes, logger)
+
+    if disk_guard_changed and not client.dry_run:
+        torrents = client.get_torrents()
+        files_cache.clear()
+        budget = compute_budget(config, state_store.data, torrents, client, files_cache)
+
+    triaged_any = run_triage(config, state_store, torrents, client, budget, files_cache, logger)
+    if triaged_any and not client.dry_run:
+        torrents = client.get_torrents()
+        files_cache.clear()
+
+    run_allocation(config, state_store, torrents, client, budget, files_cache, logger)
+
+    laptop_online = probe_laptop(config["laptop_host"], int(config["laptop_port"]), timeout=2.0)
+    if not laptop_online:
+        logger.info("Laptop offline (%s:%s); ensuring %s torrents are stopped", config["laptop_host"], config["laptop_port"], config["tags"]["seed"])
+        pause_seed_torrents(torrents, config["tags"]["seed"], client, logger)
+        return 0
+
+    logger.info("Laptop online (%s:%s)", config["laptop_host"], config["laptop_port"])
+    try:
+        if not ensure_mounted(config, client.dry_run, logger):
+            return 1
+
+        torrents = client.get_torrents()
+        drain_single_torrents(config, torrents, client, logger)
+        drained_any, had_error = drain_batch_torrents(config, state_store, torrents, client, files_cache, logger)
+    except LaptopDisconnectedDuringOp as exc:
+        logger.info("%s; pausing %s torrents cleanly", exc, config["tags"]["seed"])
+        try:
+            torrents = client.get_torrents()
+            pause_seed_torrents(torrents, config["tags"]["seed"], client, logger)
+        except QbtUnavailableError:
+            pass
+        return 0
+
+    if drained_any and not client.dry_run:
+        torrents = client.get_torrents()
+        files_cache.clear()
+        budget = compute_budget(config, state_store.data, torrents, client, files_cache)
+        run_disk_guard(config, state_store, torrents, client, budget.free_bytes, logger)
+        run_allocation(config, state_store, torrents, client, budget, files_cache, logger)
+
+    torrents = client.get_torrents()
+    files_cache.clear()
+    manage_seed_torrents(config, state_store, torrents, client, files_cache, logger)
+
+    return 1 if had_error else 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Create CLI argument parser."""
+    parser = argparse.ArgumentParser(description="Automated staging, batching, and seeding orchestrator for qBittorrent.")
+    parser.add_argument("--on-disconnect", action="store_true", help="Fast lock-free pause of seed-laptop torrents.")
+    parser.add_argument("--dry-run", action="store_true", help="Plan actions without mutating qBittorrent, disk, or state.")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="Path to config.json.")
+    parser.add_argument("--credentials", type=Path, default=DEFAULT_CREDENTIALS_PATH, help="Path to credentials.json.")
+    parser.add_argument("--state", type=Path, default=DEFAULT_STATE_PATH, help="Path to state.json.")
+    parser.add_argument("--verbose", action="store_true", help="Enable debug logging.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for CLI and systemd service invocations."""
+    args = build_arg_parser().parse_args(argv)
+    logger = configure_logging(verbose=args.verbose, use_syslog=args.on_disconnect)
+
+    if args.on_disconnect:
+        return run_on_disconnect(args.config, args.credentials, logger)
+
+    lock_fd = acquire_lock()
+    if lock_fd is None:
+        logger.info("Another qbt-orchestrator instance is already running; exiting.")
+        return 0
+
+    try:
+        config = load_config(args.config)
+        check_qbt_reachable(config["qbt_url"], timeout=3.0)
+        username, password = load_credentials(args.credentials)
+
+        client = QbtClient(config["qbt_url"], timeout=10.0, dry_run=args.dry_run, logger=logger)
+        client.login(username, password)
+        client.detect_api_version()
+
+        state_store = StateStore(args.state, dry_run=args.dry_run, logger=logger)
+        state_store.load()
+
+        return run_cycle(config, state_store, client, logger)
+    except QbtUnavailableError as exc:
+        logger.info("qBittorrent unavailable; exiting cleanly: %s", exc)
+        return 0
+    except QbtAuthError as exc:
+        logger.error("Authentication failure: %s", exc)
+        return 1
+    except Exception as exc:
+        logger.exception("Orchestrator failure: %s", exc)
+        return 1
+    finally:
+        os.close(lock_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

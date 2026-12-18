@@ -1,0 +1,24 @@
+# Required / recommended keys in ~/.config/qBittorrent/qBittorrent.conf
+# IMPORTANT: Stop qbittorrent-nox before editing qBittorrent.conf!
+
+[BitTorrent]
+# Local staging directory on the server SSD
+Session\DefaultSavePath=/home/YOUR_USER/staging
+
+# Mandatory for FUSE/SSHFS stability (never use MemoryMappedFiles over SSHFS)
+Session\DiskIOType=SimplePreadPwrite
+Session\DiskIOReadMode=EnableOSCache
+Session\DiskIOWriteMode=EnableOSCache
+Session\Preallocation=false
+Session\AsyncIOThreadsCount=8
+Session\FilePoolSize=100
+
+# Supported with both true and false; qbt-orchestrator handles .!qB safely
+Session\AddExtensionToIncompleteFiles=true
+
+# Recommended: stop magnet links after metadata is received so qbt-orchestrator triages first
+Session\TorrentStopCondition=MetadataReceived
+
+[Preferences]
+WebUI\Address=127.0.0.1
+WebUI\Port=5002

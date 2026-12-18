@@ -1,0 +1,24 @@
+{
+  "qbt_url": "http://127.0.0.1:5002",
+  "staging_dir": "/home/YOUR_USER/staging",
+  "mount_dir": "/home/YOUR_USER/mnt/sftp-torrents",
+  "mount_script": "/home/YOUR_USER/.local/bin/mount-torrents",
+  "laptop_host": "198.51.100.10",
+  "laptop_port": 2022,
+  "laptop_user": "YOUR_REMOTE_USER",
+  "laptop_remote_dir": "/home/YOUR_REMOTE_USER/Torrents",
+  "ssh_key_path": "/home/YOUR_USER/.ssh/id_ed25519_sftp_torrents",
+  "known_hosts_path": "/home/YOUR_USER/.ssh/known_hosts",
+  "disk_pause_threshold_gib": 10.0,
+  "disk_resume_threshold_gib": 15.0,
+  "staging_safety_reserve_gib": 12.0,
+  "knapsack_unit_mib": 16,
+  "recheck_cooldown_sec": 600,
+  "tags": {
+    "intake": "auto",
+    "single": "auto-single",
+    "batch": "auto-batch",
+    "too_big": "too-big",
+    "seed": "seed-laptop"
+  }
+}
